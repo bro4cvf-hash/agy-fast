@@ -26,7 +26,7 @@ import {
 } from "./utils/session-workspace.js";
 import { createMcpTelemetryObserver } from "./utils/telemetry.js";
 
-const SERVER_VERSION = "0.3.3";
+const SERVER_VERSION = "0.3.4";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -898,7 +898,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "run_checks",
       description:
-        `Batch >=2 independent non-interactive shell commands concurrently (1 short cmd: run_command). Windows auto-routes .ps1/PowerShell syntax to PowerShell; shell overrides (auto|powershell|pwsh|cmd). outputMode 'compact' (default) hides pass logs; 'full' keeps stdout. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget. Absolute cwd if no roots/list; command.cwd overrides; name is label. maxChars=8000 (8800B max).`,
+        `Batch >=2 independent non-interactive shell commands concurrently (1 short cmd: run_command). Windows auto-routes .ps1/PowerShell syntax; shell overrides (auto|powershell|pwsh|cmd). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps stdout. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget (unstarted cmds marked not run). Abs cwd if no roots/list; command.cwd overrides; name is label. maxChars=8000 (8800B max).`,
       inputSchema: {
         type: "object",
         properties: {
