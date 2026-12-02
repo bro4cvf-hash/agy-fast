@@ -1042,4 +1042,103 @@ describe("agy-fast evolution feedback system", () => {
     assert.ok(slow);
     assert.equal(slow.count, 3);
   });
+
+  it("does not emit mcp:apply_edits:slow on 60s verify timeouts, failing verify, or spilled verify", async () => {
+    const observer = createMcpTelemetryObserver({
+      env: { AGY_FAST_FEEDBACK: "on", AGY_FAST_FEEDBACK_REPO: tmpRepo },
+      sessionId: "apply-edits-verify-timeout-1",
+    });
+
+    // 1. 60s verify timeout (60195ms total, 60050ms verify) -> effective 145ms -> no slow
+    observer.observe({
+      tool: "apply_edits",
+      rawArgs: { edits: [], verify: "npm run build" },
+      workspaceDir: "/work/demo",
+      result: {
+        text: "Applied edits to 1 file(s): [VERIFY TIMEOUT — fix before proceeding]\n- a.ts: updated (1 match), lines +1\n\nVerify [TIMEOUT in 60050ms] `npm run build`:\nTIMED OUT\nTip: verify hit default 60s timeout; set verifyTimeoutSec (up to 150s) or defer >60s checks to run_command.",
+        isError: false,
+      },
+      durationMs: 60195,
+    });
+
+    // 2. Failing verify taking 7550ms (7744ms total) -> effective 194ms -> no slow
+    observer.observe({
+      tool: "apply_edits",
+      rawArgs: { edits: [], verify: "npm test" },
+      workspaceDir: "/work/demo",
+      result: {
+        text: "Applied edits to 1 file(s): [VERIFY FAIL (exit 1) — fix before proceeding]\n- a.ts: updated (1 match), lines +1\n\nVerify [FAIL (exit 1) in 7550ms] `npm test`:\nFAIL\n\nFull output saved: /tmp/verify-fail.txt",
+        isError: false,
+      },
+      durationMs: 7744,
+    });
+
+    // 3. ERROR verify taking 4500ms (4600ms total) -> effective 100ms -> no slow
+    observer.observe({
+      tool: "apply_edits",
+      rawArgs: { edits: [], verify: { command: "missing-cmd" } },
+      workspaceDir: "/work/demo",
+      result: {
+        text: "Applied edits to 1 file(s): [VERIFY ERROR — fix before proceeding]\n- a.ts: updated (1 match), lines +1\n\nVerify [ERROR in 4500ms] `missing-cmd`:\nspawn error: ENOENT",
+        isError: false,
+      },
+      durationMs: 4600,
+    });
+
+    await observer.flush();
+    await assert.rejects(fs.stat(getFeedbackStorePath(tmpRepo)));
+  });
+
+  it("classifies run_checks timeouts strictly by timeout headers and records timeoutSec context", async () => {
+    const observer = createMcpTelemetryObserver({
+      env: { AGY_FAST_FEEDBACK: "on", AGY_FAST_FEEDBACK_REPO: tmpRepo },
+      sessionId: "run-checks-timeout-1",
+    });
+
+    // 1. Passing command mentioning [TIMEOUT] in stdout -> does NOT trigger mcp:run_checks:timeout
+    observer.observe({
+      tool: "run_checks",
+      rawArgs: { commands: ["npm test", "npm run lint"] },
+      workspaceDir: "/work/demo",
+      result: {
+        text: "Checks: 2/2 passed (wall: 500ms)\n\n- [PASS 250ms] test (`npm test`): handles [TIMEOUT] cleanly\n\n- [PASS 250ms] lint (`npm run lint`): OK",
+        isError: false,
+      },
+      durationMs: 500,
+    });
+    await observer.flush();
+    await assert.rejects(fs.stat(getFeedbackStorePath(tmpRepo)));
+
+    // 2. Real default-60s timeout header -> emits mcp:run_checks:timeout with default 60s label
+    observer.observe({
+      tool: "run_checks",
+      rawArgs: { commands: ["npm run build", "npm test"] },
+      workspaceDir: "/work/demo",
+      result: {
+        text: "Checks: 1/2 passed, 1 failed (wall: 60185ms)\n\n- [PASS 200ms] test (`npm test`): OK\n\n## [TIMEOUT 60120ms] build\n$ npm run build\nTIMED OUT",
+        isError: false,
+      },
+      durationMs: 60185,
+    });
+
+    // 3. Real explicit timeoutSec timeout -> records explicit timeoutSec in detail
+    observer.observe({
+      tool: "run_checks",
+      rawArgs: { commands: ["npm run e2e", "npm run lint"], timeoutSec: 12 },
+      workspaceDir: "/work/demo",
+      result: {
+        text: "Checks: 1/2 passed, 1 failed (wall: 12100ms)\n\n- [PASS 100ms] lint (`npm run lint`): OK\n\n## [TIMEOUT 12050ms] e2e\n$ npm run e2e\nTIMED OUT",
+        isError: false,
+      },
+      durationMs: 12100,
+    });
+    await observer.flush();
+
+    const store = await readFeedbackStore(tmpRepo);
+    const timeoutItem = store.items["mcp:run_checks:timeout"];
+    assert.ok(timeoutItem, "Expected mcp:run_checks:timeout item");
+    assert.equal(timeoutItem.count, 2);
+    assert.match(timeoutItem.evidence[0]!.detail, /run_checks timeout after 60185ms \(default 60s\)/);
+    assert.match(timeoutItem.evidence[1]!.detail, /run_checks timeout after 12100ms \(timeoutSec=12s\)/);
+  });
 });

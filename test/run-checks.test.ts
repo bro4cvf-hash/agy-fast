@@ -1455,4 +1455,76 @@ describe("run_checks", () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("surfaces actionable timeout guidance for default 60s and shared-budget timeouts without bloating short explicit probes", async () => {
+    // 1. Command hitting default timeoutSec -> shows timeoutSec / run_command tip (compact & full)
+    const defaultCompact = await runChecks(
+      {
+        commands: [
+          {
+            name: "slow-build",
+            command: `${nodeBin} -e "setTimeout(() => {}, 10000)"`,
+          },
+        ],
+      },
+      150_000,
+      { defaultTimeoutMs: 250 },
+    );
+    assert.equal(defaultCompact.isError, false);
+    assert.match(defaultCompact.text, /## \[TIMEOUT \d+ms\] slow-build/);
+    assert.match(
+      defaultCompact.text,
+      /Tip: command hit default 60s timeoutSec; set timeoutSec \(up to 150s shared MCP call budget\) or defer >60s builds\/suites to run_command\./,
+    );
+
+    const defaultFull = await runChecks(
+      {
+        outputMode: "full",
+        commands: [
+          {
+            name: "slow-build",
+            command: `${nodeBin} -e "setTimeout(() => {}, 10000)"`,
+          },
+        ],
+      },
+      150_000,
+      { defaultTimeoutMs: 250 },
+    );
+    assert.equal(defaultFull.isError, false);
+    assert.match(defaultFull.text, /## \[TIMEOUT\] slow-build/);
+    assert.match(defaultFull.text, /Tip: command hit default 60s timeoutSec/);
+
+    // 2. Command capped by shared MCP call budget -> shows shared budget tip
+    const budgetCapped = await runChecks(
+      {
+        commands: [
+          {
+            name: "slow-suite",
+            command: `${nodeBin} -e "setTimeout(() => {}, 10000)"`,
+          },
+        ],
+      },
+      250,
+    );
+    assert.equal(budgetCapped.isError, false);
+    assert.match(budgetCapped.text, /## \[TIMEOUT \d+ms\] slow-suite/);
+    assert.match(
+      budgetCapped.text,
+      /Tip: command hit remaining shared \d+s MCP call budget; run fewer slow commands per call or defer slow builds\/suites to run_command\./,
+    );
+
+    // 3. Explicit short timeoutSec: 1 -> does NOT emit the default-60s tip
+    const explicitShort = await runChecks({
+      timeoutSec: 1,
+      commands: [
+        {
+          name: "probe",
+          command: `${nodeBin} -e "setTimeout(() => {}, 10000)"`,
+        },
+      ],
+    });
+    assert.equal(explicitShort.isError, false);
+    assert.match(explicitShort.text, /## \[TIMEOUT \d+ms\] probe/);
+    assert.doesNotMatch(explicitShort.text, /Tip: command hit/);
+  });
 });

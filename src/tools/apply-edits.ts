@@ -519,9 +519,11 @@ export function detectWhitespaceMismatchHint(
 }
 
 function extractLineTokens(trimmedLine: string): string[] {
-  const tokens = trimmedLine.match(/[A-Za-z0-9_$]{3,}|[\u4e00-\u9fff]{2,}/g);
+  const bounded =
+    trimmedLine.length > 2000 ? trimmedLine.slice(0, 2000) : trimmedLine;
+  const tokens = bounded.match(/[A-Za-z0-9_$]{3,}|[\u4e00-\u9fff]{2,}/g);
   if (tokens && tokens.length > 0) return tokens;
-  return trimmedLine
+  return bounded
     .split(/\s+/)
     .map((s) => s.trim())
     .filter((s) => s.length >= 2);
@@ -609,6 +611,15 @@ function findClosestRegionSnippet(
   };
 
   const evaluatedStarts = new Set<number>();
+  const cachedLineTokens = new Map<number, string[]>();
+  const getLineTokens = (idx: number, trimmedText: string): string[] => {
+    let cached = cachedLineTokens.get(idx);
+    if (cached === undefined) {
+      cached = extractLineTokens(trimmedText);
+      cachedLineTokens.set(idx, cached);
+    }
+    return cached;
+  };
   let bestStart = -1;
   let bestScore = 0;
 
@@ -643,7 +654,7 @@ function findClosestRegionSnippet(
       ) {
         total += isHighEntropy ? 6 : 3.5;
       } else if (tTokens.size > 0) {
-        const lineTokens = extractLineTokens(fLine);
+        const lineTokens = getLineTokens(fIdx, fLine);
         let hits = 0;
         for (const tok of lineTokens) {
           if (tTokens.has(tok)) hits += 1;
@@ -676,7 +687,7 @@ function findClosestRegionSnippet(
       ) {
         matchedAnchor = true;
       } else if (anchor.tokens.size > 0) {
-        const lineTokens = extractLineTokens(line);
+        const lineTokens = getLineTokens(i, line);
         let hits = 0;
         for (const tok of lineTokens) {
           if (anchor.tokens.has(tok)) hits += 1;
@@ -2207,6 +2218,7 @@ function packCompactDiffsWithinBudget(diffBlocks: string[], maxBytes: number): s
 
 export async function runApplyEdits(
   input: ApplyEditsInput,
+  testHooks?: { defaultVerifyTimeoutMs?: number },
 ): Promise<{ text: string; isError: boolean }> {
   const parsedEdits = parseMaybeJsonArray(input?.edits);
   if (!parsedEdits.ok) {
@@ -2424,9 +2436,21 @@ export async function runApplyEdits(
   >();
   const errors: string[] = [];
 
+  const resolvedPaths = await Promise.all(
+    normalizedEdits.map(async (entry) => {
+      if (typeof entry.path !== "string" || !entry.path.trim()) {
+        return null;
+      }
+      const absPath = resolvePath(entry.path, baseCwd);
+      const writeTargetPath = await canonicalizeTargetPath(absPath);
+      return { absPath, writeTargetPath };
+    }),
+  );
+
   for (let i = 0; i < normalizedEdits.length; i++) {
     const entry = normalizedEdits[i]!;
-    if (typeof entry.path !== "string" || !entry.path.trim()) {
+    const resolved = resolvedPaths[i];
+    if (!resolved) {
       errors.push(`edits[${i}]: 'path' must be a non-empty string`);
       if (entry.hunkAliasErrors) {
         for (const err of entry.hunkAliasErrors) {
@@ -2436,8 +2460,7 @@ export async function runApplyEdits(
       continue;
     }
 
-    const absPath = resolvePath(entry.path, baseCwd);
-    const writeTargetPath = await canonicalizeTargetPath(absPath);
+    const { absPath, writeTargetPath } = resolved;
     const relPath = toPosixPath(path.relative(baseCwd, absPath)) || path.basename(absPath);
     if (entry.hunkAliasErrors && entry.hunkAliasErrors.length > 0) {
       for (const err of entry.hunkAliasErrors) {
@@ -2504,7 +2527,25 @@ export async function runApplyEdits(
     };
   }
 
-  // Phase 1: validate and plan every file in memory
+  // Phase 1: validate and plan every file in memory (pre-read hunk files concurrently)
+  const prefetchedFiles = new Map<
+    string,
+    | { ok: true; data: Awaited<ReturnType<typeof readTextFile>> }
+    | { ok: false; error: unknown }
+  >();
+  await Promise.all(
+    [...mergedByPath.values()]
+      .filter((item) => item.create === undefined)
+      .map(async (item) => {
+        try {
+          const data = await readTextFile(item.writeTargetPath);
+          prefetchedFiles.set(item.writeTargetPath, { ok: true, data });
+        } catch (error) {
+          prefetchedFiles.set(item.writeTargetPath, { ok: false, error });
+        }
+      }),
+  );
+
   const plans: PlannedWrite[] = [];
   for (const item of mergedByPath.values()) {
     if (item.create !== undefined) {
@@ -2633,13 +2674,25 @@ export async function runApplyEdits(
 
     // Existing file hunks
     let fileData;
-    try {
-      fileData = await readTextFile(item.writeTargetPath);
-    } catch (err) {
-      errors.push(
-        `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      continue;
+    const prefetched = prefetchedFiles.get(item.writeTargetPath);
+    if (prefetched) {
+      if (!prefetched.ok) {
+        const err = prefetched.error;
+        errors.push(
+          `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        continue;
+      }
+      fileData = prefetched.data;
+    } else {
+      try {
+        fileData = await readTextFile(item.writeTargetPath);
+      } catch (err) {
+        errors.push(
+          `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        continue;
+      }
     }
     if (!isUtf8(fileData.rawBuffer)) {
       errors.push(
@@ -2648,7 +2701,10 @@ export async function runApplyEdits(
       continue;
     }
 
-    const normalizedOriginal = fileData.rawContent.replace(/\r\n/g, "\n");
+    const normalizedOriginal =
+      fileData.mixedEol || fileData.eol === "\r\n"
+        ? fileData.rawContent.replace(/\r\n/g, "\n")
+        : fileData.rawContent;
     const planned = planHunksForContent(normalizedOriginal, item.hunks, item.relPath);
     if (planned.errors.length > 0) {
       errors.push(...planned.errors);
@@ -2801,15 +2857,19 @@ export async function runApplyEdits(
     const verifySpec = validatedVerify;
     const verifyCwd = verifySpec.cwd ? resolvePath(verifySpec.cwd, baseCwd) : baseCwd;
     const timeoutCandidate: unknown = verifySpec.timeoutSec ?? input.verifyTimeoutSec;
-    const rawTimeoutSec =
+    const hasExplicitVerifyTimeout =
       (typeof timeoutCandidate === "number" ||
-        (typeof timeoutCandidate === "string" && timeoutCandidate.trim() !== ""))
-        ? Number(timeoutCandidate)
-        : 60;
-    const timeoutMs =
-      (Number.isFinite(rawTimeoutSec)
-        ? Math.max(1, Math.min(MCP_CALL_BUDGET_SEC, Math.trunc(rawTimeoutSec)))
-        : 60) * 1000;
+        (typeof timeoutCandidate === "string" && timeoutCandidate.trim() !== "")) &&
+      Number.isFinite(Number(timeoutCandidate));
+    const defaultVerifyTimeoutMs =
+      testHooks?.defaultVerifyTimeoutMs !== undefined &&
+      Number.isFinite(testHooks.defaultVerifyTimeoutMs) &&
+      testHooks.defaultVerifyTimeoutMs > 0
+        ? Math.trunc(testHooks.defaultVerifyTimeoutMs)
+        : 60_000;
+    const timeoutMs = hasExplicitVerifyTimeout
+      ? Math.max(1, Math.min(MCP_CALL_BUDGET_SEC, Math.trunc(Number(timeoutCandidate)))) * 1000
+      : defaultVerifyTimeoutMs;
     const rawMaxVerifyChars = Number(input.maxVerifyChars ?? 4000);
     const maxVerifyChars = Number.isFinite(rawMaxVerifyChars)
       ? Math.max(300, Math.min(7_500, Math.trunc(rawMaxVerifyChars)))
@@ -2978,6 +3038,19 @@ export async function runApplyEdits(
         if (packedDiff) {
           finalText = `${finalText}\n\n${packedDiff}`;
         }
+      }
+    }
+
+    if (res.timedOut && !hasExplicitVerifyTimeout) {
+      const verifyTimeoutTip = `\nTip: verify hit default 60s timeout; set verifyTimeoutSec (up to ${MCP_CALL_BUDGET_SEC}s) or defer >60s checks to run_command.`;
+      const currentBytes =
+        Buffer.byteLength(finalText, "utf8") +
+        Buffer.byteLength(spillFooter, "utf8");
+      if (
+        currentBytes + Buffer.byteLength(verifyTimeoutTip, "utf8") <=
+        DEFAULT_INLINE_MAX_BYTES
+      ) {
+        finalText = `${finalText}${verifyTimeoutTip}`;
       }
     }
 

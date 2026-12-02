@@ -58,6 +58,7 @@ interface NormalizedCommand {
   command: string;
   cwd: string;
   timeoutMs: number;
+  explicitTimeout: boolean;
   shell?: ShellPreference;
 }
 
@@ -91,6 +92,7 @@ interface CheckRunOutcome {
   /** null when the call budget ran out before the command could start. */
   result: ExecResult | null;
   passed: boolean;
+  budgetCapped: boolean;
 }
 
 async function mapWithConcurrency<T, R>(
@@ -229,6 +231,7 @@ function shrinkPassBlocks(
 export async function runChecks(
   input: RunChecksInput,
   budgetMs = MCP_CALL_BUDGET_SEC * 1000,
+  testHooks?: { defaultTimeoutMs?: number },
 ): Promise<{ text: string; isError: boolean }> {
   const parsedCommands = parseMaybeJsonArray(input?.commands);
   if (!parsedCommands.ok) {
@@ -313,7 +316,14 @@ export async function runChecks(
   }
 
   const concurrency = clampInt(input.concurrency, 1, 8, 4);
-  const defaultTimeoutSec = clampInt(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
+  const parsedDefaultTimeout = parseTimeoutSec(input.timeoutSec);
+  const defaultTimeoutSec = parsedDefaultTimeout.clampedSec ?? 60;
+  const fallbackDefaultTimeoutMs =
+    testHooks?.defaultTimeoutMs !== undefined &&
+    Number.isFinite(testHooks.defaultTimeoutMs) &&
+    testHooks.defaultTimeoutMs > 0
+      ? Math.trunc(testHooks.defaultTimeoutMs)
+      : defaultTimeoutSec * 1000;
   const outputMode = input.outputMode === "full" ? "full" : "compact";
   const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8_000);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
@@ -366,18 +376,20 @@ export async function runChecks(
         };
       }
     }
-    const cmdTimeoutSec = clampInt(
-      spec.timeoutSec,
-      1,
-      MCP_CALL_BUDGET_SEC,
-      defaultTimeoutSec,
-    );
+    const parsedSpecTimeout = parseTimeoutSec(spec.timeoutSec);
+    const explicitTimeout = parsedSpecTimeout.provided || parsedDefaultTimeout.provided;
+    const timeoutMs = parsedSpecTimeout.provided
+      ? parsedSpecTimeout.clampedSec! * 1000
+      : parsedDefaultTimeout.provided
+        ? parsedDefaultTimeout.clampedSec! * 1000
+        : fallbackDefaultTimeoutMs;
     normalized.push({
       index: i,
       name: spec.name?.trim() || `check-${i + 1}`,
       command: spec.command.trim(),
       cwd: cmdCwd,
-      timeoutMs: cmdTimeoutSec * 1000,
+      timeoutMs,
+      explicitTimeout,
       shell: parsedSpecShell.value ?? defaultShell,
     });
   }
@@ -394,14 +406,17 @@ export async function runChecks(
     async (spec) => {
       const remainingMs = deadline - performance.now();
       // exec-utils clamps timeouts to >=100ms plus kill grace; avoid starting doomed commands
-      if (remainingMs < 100) return { spec, result: null, passed: false };
+      if (remainingMs < 100) {
+        return { spec, result: null, passed: false, budgetCapped: true };
+      }
+      const budgetCapped = remainingMs < spec.timeoutMs;
       const result = await runShellCommandAsync(spec.command, {
         cwd: spec.cwd,
         timeoutMs: Math.min(spec.timeoutMs, remainingMs),
         shell: spec.shell,
       });
       const passed = !result.error && !result.timedOut && result.exitCode === 0;
-      return { spec, result, passed };
+      return { spec, result, passed, budgetCapped };
     },
   );
   const wallMs = Math.round(performance.now() - wallStart);
@@ -483,6 +498,8 @@ export async function runChecks(
   const fullModeTip =
     '\nTip: omit outputMode (defaults to "compact") for pass/fail checks to preserve failure logs.';
   const fullModeTipBytes = Buffer.byteLength(fullModeTip, "utf8");
+  const timeoutTip = buildTimeoutTip(outcomes, safeBudgetMs);
+  const timeoutTipBytes = Buffer.byteLength(timeoutTip, "utf8");
 
   // Precompute normalized/prepared entries once so optional spill re-budgeting avoids redundant ANSI/folding passes.
   const fullPreparedEntries =
@@ -646,13 +663,23 @@ export async function runChecks(
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const willTruncateFull =
         totalRawFullChars > availChars || totalRawFullBytes > availBytes;
+      const canReserveTimeoutTip =
+        timeoutTip.length > 0 &&
+        bodyBudget >= 400 + timeoutTip.length &&
+        bodyByteBudget >= 400 + timeoutTipBytes;
       const canReserveFullTip =
         willTruncateFull &&
         hasPassingOutputInFullMode &&
-        bodyBudget >= 400 + fullModeTip.length &&
-        bodyByteBudget >= 400 + fullModeTipBytes;
-      const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
-      const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;
+        bodyBudget >=
+          400 + fullModeTip.length + (canReserveTimeoutTip ? timeoutTip.length : 0) &&
+        bodyByteBudget >=
+          400 + fullModeTipBytes + (canReserveTimeoutTip ? timeoutTipBytes : 0);
+      const reserveTipChars =
+        (canReserveFullTip ? fullModeTip.length : 0) +
+        (canReserveTimeoutTip ? timeoutTip.length : 0);
+      const reserveTipBytes =
+        (canReserveFullTip ? fullModeTipBytes : 0) +
+        (canReserveTimeoutTip ? timeoutTipBytes : 0);
 
       const fullCharBudgets = computeWaterFillBudgets(
         rawEntries.map((e) => e.charSize),
@@ -893,31 +920,39 @@ export async function runChecks(
       }
     }
 
+    const appendTimeoutTip =
+      timeoutTip.length > 0 &&
+      bodyBudget >= 400 + timeoutTip.length &&
+      bodyByteBudget >= 400 + timeoutTipBytes;
     const appendFullTip =
       outputMode === "full" &&
       fullModeTruncated &&
       hasPassingOutputInFullMode &&
-      bodyBudget >= 400 + fullModeTip.length &&
-      bodyByteBudget >= 400 + fullModeTipBytes;
+      bodyBudget >=
+        400 + fullModeTip.length + (appendTimeoutTip ? timeoutTip.length : 0) &&
+      bodyByteBudget >=
+        400 + fullModeTipBytes + (appendTimeoutTip ? timeoutTipBytes : 0);
+    const activeTip = `${appendFullTip ? fullModeTip : ""}${appendTimeoutTip ? timeoutTip : ""}`;
+    const activeTipBytes =
+      (appendFullTip ? fullModeTipBytes : 0) +
+      (appendTimeoutTip ? timeoutTipBytes : 0);
     const nonEmptyBlocks = blocks.filter((b) => b.length > 0);
     const rawJoined = nonEmptyBlocks.join(separator);
     const fittedBlocks = fitSectionsToByteBudget(
       nonEmptyBlocks,
-      appendFullTip ? Math.max(0, bodyBudget - fullModeTip.length) : bodyBudget,
-      appendFullTip
-        ? Math.max(0, bodyByteBudget - fullModeTipBytes)
-        : bodyByteBudget,
+      activeTip ? Math.max(0, bodyBudget - activeTip.length) : bodyBudget,
+      activeTip ? Math.max(0, bodyByteBudget - activeTipBytes) : bodyByteBudget,
       separator,
       "head-tail",
     );
     if (fittedBlocks !== rawJoined) truncated = true;
     let assembled = `${summaryHeader}${separator}${fittedBlocks}`;
     if (
-      appendFullTip &&
-      assembled.length + fullModeTip.length <= targetMaxChars &&
-      Buffer.byteLength(assembled, "utf8") + fullModeTipBytes <= targetMaxBytes
+      activeTip &&
+      assembled.length + activeTip.length <= targetMaxChars &&
+      Buffer.byteLength(assembled, "utf8") + activeTipBytes <= targetMaxBytes
     ) {
-      assembled = `${assembled}${fullModeTip}`;
+      assembled = `${assembled}${activeTip}`;
     }
     let text = truncateWithNotice(assembled, targetMaxChars);
     if (text !== assembled) truncated = true;
@@ -1002,6 +1037,43 @@ function buildRunChecksSpillContent(
     sections.push(`${headerLine}\n${body}`);
   }
   return `${sections.join("\n\n")}\n`;
+}
+
+function parseTimeoutSec(val: unknown): { provided: boolean; clampedSec?: number } {
+  if (typeof val !== "number" && typeof val !== "string") return { provided: false };
+  if (typeof val === "string" && val.trim() === "") return { provided: false };
+  const num = Number(val);
+  if (!Number.isFinite(num)) return { provided: false };
+  return {
+    provided: true,
+    clampedSec: Math.max(1, Math.min(MCP_CALL_BUDGET_SEC, Math.trunc(num))),
+  };
+}
+
+function buildTimeoutTip(outcomes: CheckRunOutcome[], safeBudgetMs: number): string {
+  const timedOut = outcomes.filter((o) => o.result?.timedOut);
+  if (timedOut.length === 0) return "";
+
+  const hitDefault = timedOut.some((o) => !o.spec.explicitTimeout && !o.budgetCapped);
+  const hitSharedBudget = timedOut.some((o) => o.budgetCapped);
+  const hitExplicitLong = timedOut.some(
+    (o) => o.spec.explicitTimeout && !o.budgetCapped && o.spec.timeoutMs >= 60_000,
+  );
+  const budgetSec = Math.round(safeBudgetMs / 1000);
+
+  if (hitDefault && hitSharedBudget) {
+    return `\nTip: timed-out command(s) hit default 60s timeoutSec or shared ${budgetSec}s MCP call budget; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s) or defer >60s builds/suites to run_command.`;
+  }
+  if (hitDefault) {
+    return `\nTip: command hit default 60s timeoutSec; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s shared MCP call budget) or defer >60s builds/suites to run_command.`;
+  }
+  if (hitSharedBudget) {
+    return `\nTip: command hit remaining shared ${budgetSec}s MCP call budget; run fewer slow commands per call or defer slow builds/suites to run_command.`;
+  }
+  if (hitExplicitLong) {
+    return `\nTip: command hit timeoutSec (max ${MCP_CALL_BUDGET_SEC}s shared MCP call budget); defer >${MCP_CALL_BUDGET_SEC}s builds/suites to run_command.`;
+  }
+  return "";
 }
 
 function clampInt(val: unknown, min: number, max: number, fallback: number): number {

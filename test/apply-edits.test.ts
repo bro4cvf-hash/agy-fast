@@ -3511,4 +3511,73 @@ describe("apply_edits", () => {
       /Whitespace mismatch at L75000-L75001 \(\+4 more\): file uses tabs \(\\t\), target used spaces\./,
     );
   });
+
+  it("bounds closest-region token scanning on large/minified files and surfaces default verify timeout tip", async () => {
+    const bigLines = [
+      ...Array.from({ length: 15_000 }, (_, i) => `const item_${i} = ${i};`),
+      "const minifiedBlob = '" + "alphaBetaGamma ".repeat(400) + "';",
+      "function targetAnchorAlpha(inputValue: string) {",
+      "  const normalized = inputValue.trim();",
+      "  return normalized.toUpperCase();",
+      "}",
+      ...Array.from({ length: 5_000 }, (_, i) => `const tail_${i} = ${i};`),
+    ];
+    const bigFile = path.join(tmpDir, "big-closest.ts");
+    await fs.writeFile(bigFile, bigLines.join("\n") + "\n", "utf8");
+
+    const t0 = performance.now();
+    const missRes = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "big-closest.ts",
+          hunks: [
+            {
+              target: [
+                "function targetAnchorAlpha(inputValue: string) {",
+                "  const normalized = inputValue.trimLower();",
+                "  return normalized.toUpperCase();",
+                "}",
+              ].join("\n"),
+              replacement: "const replaced = true;",
+            },
+          ],
+        },
+      ],
+    });
+    const scanMs = performance.now() - t0;
+    assert.equal(missRes.isError, true);
+    assert.match(missRes.text, /Closest match near line 15002/);
+    assert.ok(scanMs < 400, `Expected bounded closest-match scan (<400ms), took ${scanMs.toFixed(1)}ms`);
+
+    // Verify timeout tip: default verify timeout shows tip; explicit verifyTimeoutSec does not
+    const verifyFile = path.join(tmpDir, "verify-timeout.ts");
+    await fs.writeFile(verifyFile, "export const x = 1;\n", "utf8");
+    const defaultTimeoutRes = await runApplyEdits(
+      {
+        cwd: tmpDir,
+        edits: [
+          { path: "verify-timeout.ts", hunks: [{ target: "x = 1", replacement: "x = 2" }] },
+        ],
+        verify: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 10000)"`,
+      },
+      { defaultVerifyTimeoutMs: 250 },
+    );
+    assert.equal(defaultTimeoutRes.isError, false);
+    assert.match(defaultTimeoutRes.text, /\[VERIFY TIMEOUT — fix before proceeding\]/);
+    assert.match(defaultTimeoutRes.text, /Tip: verify hit default 60s timeout; set verifyTimeoutSec \(up to 150s\) or defer >60s checks to run_command\./);
+
+    const explicitTimeoutRes = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [
+        { path: "verify-timeout.ts", hunks: [{ target: "x = 2", replacement: "x = 3" }] },
+      ],
+      verify: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 10000)"`,
+      verifyTimeoutSec: 1,
+    });
+    assert.equal(explicitTimeoutRes.isError, false);
+    assert.match(explicitTimeoutRes.text, /Verify \[TIMEOUT in \d+ms\]/);
+    assert.doesNotMatch(explicitTimeoutRes.text, /verify hit default 60s timeout/);
+  });
 });

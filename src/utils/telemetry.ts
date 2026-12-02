@@ -125,6 +125,33 @@ function hasNonEmptyVerifyArg(verify: unknown): boolean {
   return false;
 }
 
+const RUN_CHECKS_TIMEOUT_HEADER_RE = /^## \[TIMEOUT(?:\s+\d+ms)?\]/m;
+const APPLY_EDITS_VERIFY_TIMING_RE =
+  /(?:^|\n)Verify \[(?:PASS|TIMEOUT|ERROR|FAIL \([^)\n]+\)) in (\d+)ms\]/;
+
+function describeRunChecksTimeoutArg(rawArgs: Record<string, unknown>): string {
+  const rawTimeout = rawArgs.timeoutSec;
+  if (
+    (typeof rawTimeout === "number" ||
+      (typeof rawTimeout === "string" && rawTimeout.trim() !== "")) &&
+    Number.isFinite(Number(rawTimeout))
+  ) {
+    return `timeoutSec=${Math.trunc(Number(rawTimeout))}s`;
+  }
+  if (Array.isArray(rawArgs.commands)) {
+    const hasPerCmd = rawArgs.commands.some((item) => {
+      if (!item || typeof item !== "object") return false;
+      const t = (item as { timeoutSec?: unknown }).timeoutSec;
+      return (
+        (typeof t === "number" || (typeof t === "string" && t.trim() !== "")) &&
+        Number.isFinite(Number(t))
+      );
+    });
+    if (hasPerCmd) return "per-cmd timeoutSec";
+  }
+  return "default 60s";
+}
+
 function getEffectiveSlowDurationMs(
   call: ToolCallObservation,
   text: string,
@@ -132,7 +159,7 @@ function getEffectiveSlowDurationMs(
   if (call.tool !== "apply_edits" || Boolean(call.rawArgs.dryRun)) {
     return call.durationMs;
   }
-  const verifyMatch = /Verify \[[^\]]* in (\d+)ms\]/.exec(text);
+  const verifyMatch = APPLY_EDITS_VERIFY_TIMING_RE.exec(text);
   if (verifyMatch) {
     const verifyMs = Number(verifyMatch[1]);
     return Math.max(
@@ -399,7 +426,7 @@ function classifyToolObservation(
     }
   }
 
-  if (call.tool === "run_checks" && /\[TIMEOUT\b/i.test(text)) {
+  if (call.tool === "run_checks" && RUN_CHECKS_TIMEOUT_HEADER_RE.test(text)) {
     events.push({
       signature: "mcp:run_checks:timeout",
       category: "slow",
@@ -411,7 +438,7 @@ function classifyToolObservation(
       workspace: ws,
       sessionId,
       tool: call.tool,
-      detail: `run_checks timeout after ${Math.round(call.durationMs)}ms`,
+      detail: `run_checks timeout after ${Math.round(call.durationMs)}ms (${describeRunChecksTimeoutArg(call.rawArgs)})`,
     });
   } else if (call.tool !== "run_checks") {
     const effectiveDurationMs = getEffectiveSlowDurationMs(call, text);
