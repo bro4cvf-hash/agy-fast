@@ -3361,9 +3361,10 @@ function detectWhitespaceMismatchHint(fileLines, normTarget, rangeStartLine, ran
   return null;
 }
 function extractLineTokens(trimmedLine) {
-  const tokens = trimmedLine.match(/[A-Za-z0-9_$]{3,}|[\u4e00-\u9fff]{2,}/g);
+  const bounded = trimmedLine.length > 2e3 ? trimmedLine.slice(0, 2e3) : trimmedLine;
+  const tokens = bounded.match(/[A-Za-z0-9_$]{3,}|[\u4e00-\u9fff]{2,}/g);
   if (tokens && tokens.length > 0) return tokens;
-  return trimmedLine.split(/\s+/).map((s) => s.trim()).filter((s) => s.length >= 2);
+  return bounded.split(/\s+/).map((s) => s.trim()).filter((s) => s.length >= 2);
 }
 function findClosestRegionSnippet(fileLines, normTarget, rangeStartLine, rangeEndLine, preTrimmedFileLines) {
   if (fileLines.length === 0) return "";
@@ -3418,6 +3419,15 @@ function findClosestRegionSnippet(fileLines, normTarget, rangeStartLine, rangeEn
     return val;
   };
   const evaluatedStarts = /* @__PURE__ */ new Set();
+  const cachedLineTokens = /* @__PURE__ */ new Map();
+  const getLineTokens = (idx, trimmedText) => {
+    let cached = cachedLineTokens.get(idx);
+    if (cached === void 0) {
+      cached = extractLineTokens(trimmedText);
+      cachedLineTokens.set(idx, cached);
+    }
+    return cached;
+  };
   let bestStart = -1;
   let bestScore = 0;
   const scoreIndices = [];
@@ -3445,7 +3455,7 @@ function findClosestRegionSnippet(fileLines, normTarget, rangeStartLine, rangeEn
       } else if (tLine.length >= 8 && (fLine.includes(tLine) || tLine.includes(fLine))) {
         total += isHighEntropy ? 6 : 3.5;
       } else if (tTokens.size > 0) {
-        const lineTokens = extractLineTokens(fLine);
+        const lineTokens = getLineTokens(fIdx, fLine);
         let hits = 0;
         for (const tok of lineTokens) {
           if (tTokens.has(tok)) hits += 1;
@@ -3465,7 +3475,7 @@ function findClosestRegionSnippet(fileLines, normTarget, rangeStartLine, rangeEn
       if (line === anchor.text || anchor.text.length >= 8 && (line.includes(anchor.text) || anchor.text.includes(line))) {
         matchedAnchor = true;
       } else if (anchor.tokens.size > 0) {
-        const lineTokens = extractLineTokens(line);
+        const lineTokens = getLineTokens(i, line);
         let hits = 0;
         for (const tok of lineTokens) {
           if (anchor.tokens.has(tok)) hits += 1;
@@ -4653,7 +4663,7 @@ function packCompactDiffsWithinBudget(diffBlocks, maxBytes) {
   }
   return truncated ? `${kept.join("\n")}${footer}` : kept.join("\n");
 }
-async function runApplyEdits(input) {
+async function runApplyEdits(input, testHooks) {
   const parsedEdits = parseMaybeJsonArray(input?.edits);
   if (!parsedEdits.ok) {
     if (parsedEdits.kind === "corrupted_literal" || parsedEdits.kind === "wrong_type" && (typeof input?.edits === "boolean" || input?.edits === null)) {
@@ -4835,9 +4845,20 @@ async function runApplyEdits(input) {
   }
   const mergedByPath = /* @__PURE__ */ new Map();
   const errors = [];
+  const resolvedPaths = await Promise.all(
+    normalizedEdits.map(async (entry) => {
+      if (typeof entry.path !== "string" || !entry.path.trim()) {
+        return null;
+      }
+      const absPath = resolvePath(entry.path, baseCwd);
+      const writeTargetPath = await canonicalizeTargetPath(absPath);
+      return { absPath, writeTargetPath };
+    })
+  );
   for (let i = 0; i < normalizedEdits.length; i++) {
     const entry = normalizedEdits[i];
-    if (typeof entry.path !== "string" || !entry.path.trim()) {
+    const resolved = resolvedPaths[i];
+    if (!resolved) {
       errors.push(`edits[${i}]: 'path' must be a non-empty string`);
       if (entry.hunkAliasErrors) {
         for (const err of entry.hunkAliasErrors) {
@@ -4846,8 +4867,7 @@ async function runApplyEdits(input) {
       }
       continue;
     }
-    const absPath = resolvePath(entry.path, baseCwd);
-    const writeTargetPath = await canonicalizeTargetPath(absPath);
+    const { absPath, writeTargetPath } = resolved;
     const relPath = toPosixPath(path4.relative(baseCwd, absPath)) || path4.basename(absPath);
     if (entry.hunkAliasErrors && entry.hunkAliasErrors.length > 0) {
       for (const err of entry.hunkAliasErrors) {
@@ -4907,6 +4927,17 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       isError: true
     };
   }
+  const prefetchedFiles = /* @__PURE__ */ new Map();
+  await Promise.all(
+    [...mergedByPath.values()].filter((item) => item.create === void 0).map(async (item) => {
+      try {
+        const data = await readTextFile(item.writeTargetPath);
+        prefetchedFiles.set(item.writeTargetPath, { ok: true, data });
+      } catch (error) {
+        prefetchedFiles.set(item.writeTargetPath, { ok: false, error });
+      }
+    })
+  );
   const plans = [];
   for (const item of mergedByPath.values()) {
     if (item.create !== void 0) {
@@ -5024,13 +5055,25 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       continue;
     }
     let fileData;
-    try {
-      fileData = await readTextFile(item.writeTargetPath);
-    } catch (err) {
-      errors.push(
-        `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`
-      );
-      continue;
+    const prefetched = prefetchedFiles.get(item.writeTargetPath);
+    if (prefetched) {
+      if (!prefetched.ok) {
+        const err = prefetched.error;
+        errors.push(
+          `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`
+        );
+        continue;
+      }
+      fileData = prefetched.data;
+    } else {
+      try {
+        fileData = await readTextFile(item.writeTargetPath);
+      } catch (err) {
+        errors.push(
+          `${item.relPath}: ${err instanceof Error ? err.message : String(err)}`
+        );
+        continue;
+      }
     }
     if (!isUtf8(fileData.rawBuffer)) {
       errors.push(
@@ -5038,7 +5081,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       );
       continue;
     }
-    const normalizedOriginal = fileData.rawContent.replace(/\r\n/g, "\n");
+    const normalizedOriginal = fileData.mixedEol || fileData.eol === "\r\n" ? fileData.rawContent.replace(/\r\n/g, "\n") : fileData.rawContent;
     const planned = planHunksForContent(normalizedOriginal, item.hunks, item.relPath);
     if (planned.errors.length > 0) {
       errors.push(...planned.errors);
@@ -5152,8 +5195,9 @@ ${summaryLines.join("\n")}`;
     const verifySpec = validatedVerify;
     const verifyCwd = verifySpec.cwd ? resolvePath(verifySpec.cwd, baseCwd) : baseCwd;
     const timeoutCandidate = verifySpec.timeoutSec ?? input.verifyTimeoutSec;
-    const rawTimeoutSec = typeof timeoutCandidate === "number" || typeof timeoutCandidate === "string" && timeoutCandidate.trim() !== "" ? Number(timeoutCandidate) : 60;
-    const timeoutMs = (Number.isFinite(rawTimeoutSec) ? Math.max(1, Math.min(MCP_CALL_BUDGET_SEC, Math.trunc(rawTimeoutSec))) : 60) * 1e3;
+    const hasExplicitVerifyTimeout = (typeof timeoutCandidate === "number" || typeof timeoutCandidate === "string" && timeoutCandidate.trim() !== "") && Number.isFinite(Number(timeoutCandidate));
+    const defaultVerifyTimeoutMs = testHooks?.defaultVerifyTimeoutMs !== void 0 && Number.isFinite(testHooks.defaultVerifyTimeoutMs) && testHooks.defaultVerifyTimeoutMs > 0 ? Math.trunc(testHooks.defaultVerifyTimeoutMs) : 6e4;
+    const timeoutMs = hasExplicitVerifyTimeout ? Math.max(1, Math.min(MCP_CALL_BUDGET_SEC, Math.trunc(Number(timeoutCandidate)))) * 1e3 : defaultVerifyTimeoutMs;
     const rawMaxVerifyChars = Number(input.maxVerifyChars ?? 4e3);
     const maxVerifyChars = Number.isFinite(rawMaxVerifyChars) ? Math.max(300, Math.min(7500, Math.trunc(rawMaxVerifyChars))) : 4e3;
     const res = await runShellCommandAsync(verifySpec.command, {
@@ -5286,6 +5330,14 @@ ${rawVerifyBody}
 
 ${packedDiff}`;
         }
+      }
+    }
+    if (res.timedOut && !hasExplicitVerifyTimeout) {
+      const verifyTimeoutTip = `
+Tip: verify hit default 60s timeout; set verifyTimeoutSec (up to ${MCP_CALL_BUDGET_SEC}s) or defer >60s checks to run_command.`;
+      const currentBytes = Buffer.byteLength(finalText, "utf8") + Buffer.byteLength(spillFooter, "utf8");
+      if (currentBytes + Buffer.byteLength(verifyTimeoutTip, "utf8") <= DEFAULT_INLINE_MAX_BYTES) {
+        finalText = `${finalText}${verifyTimeoutTip}`;
       }
     }
     return {
@@ -7420,10 +7472,12 @@ async function runBatchSearch(input, options = {}) {
     };
   }
   const queries = rawQueries;
-  const baseCwd = resolvePath(input.cwd || process.cwd());
+  let baseCwd = resolvePath(input.cwd || process.cwd());
   try {
     const st = await fs4.stat(baseCwd);
-    if (!st.isDirectory()) {
+    if (st.isFile()) {
+      baseCwd = path5.dirname(baseCwd);
+    } else if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
   } catch {
@@ -10842,7 +10896,7 @@ function shrinkPassBlocks(passEntries, passPoolChars, passPoolBytes, blocks) {
   }
   return { passChars, passBytes, truncated };
 }
-async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
+async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3, testHooks) {
   const parsedCommands = parseMaybeJsonArray(input?.commands);
   if (!parsedCommands.ok) {
     if (parsedCommands.kind === "corrupted_literal" || parsedCommands.kind === "wrong_type" && (typeof input?.commands === "boolean" || input?.commands === null)) {
@@ -10918,7 +10972,9 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
   const concurrency = clampInt2(input.concurrency, 1, 8, 4);
-  const defaultTimeoutSec = clampInt2(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
+  const parsedDefaultTimeout = parseTimeoutSec(input.timeoutSec);
+  const defaultTimeoutSec = parsedDefaultTimeout.clampedSec ?? 60;
+  const fallbackDefaultTimeoutMs = testHooks?.defaultTimeoutMs !== void 0 && Number.isFinite(testHooks.defaultTimeoutMs) && testHooks.defaultTimeoutMs > 0 ? Math.trunc(testHooks.defaultTimeoutMs) : defaultTimeoutSec * 1e3;
   const outputMode = input.outputMode === "full" ? "full" : "compact";
   const maxChars = clampInt2(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8e3);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
@@ -10968,18 +11024,16 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
         };
       }
     }
-    const cmdTimeoutSec = clampInt2(
-      spec.timeoutSec,
-      1,
-      MCP_CALL_BUDGET_SEC,
-      defaultTimeoutSec
-    );
+    const parsedSpecTimeout = parseTimeoutSec(spec.timeoutSec);
+    const explicitTimeout = parsedSpecTimeout.provided || parsedDefaultTimeout.provided;
+    const timeoutMs = parsedSpecTimeout.provided ? parsedSpecTimeout.clampedSec * 1e3 : parsedDefaultTimeout.provided ? parsedDefaultTimeout.clampedSec * 1e3 : fallbackDefaultTimeoutMs;
     normalized.push({
       index: i,
       name: spec.name?.trim() || `check-${i + 1}`,
       command: spec.command.trim(),
       cwd: cmdCwd,
-      timeoutMs: cmdTimeoutSec * 1e3,
+      timeoutMs,
+      explicitTimeout,
       shell: parsedSpecShell.value ?? defaultShell
     });
   }
@@ -10991,14 +11045,17 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     concurrency,
     async (spec) => {
       const remainingMs = deadline - performance.now();
-      if (remainingMs < 100) return { spec, result: null, passed: false };
+      if (remainingMs < 100) {
+        return { spec, result: null, passed: false, budgetCapped: true };
+      }
+      const budgetCapped = remainingMs < spec.timeoutMs;
       const result = await runShellCommandAsync(spec.command, {
         cwd: spec.cwd,
         timeoutMs: Math.min(spec.timeoutMs, remainingMs),
         shell: spec.shell
       });
       const passed = !result.error && !result.timedOut && result.exitCode === 0;
-      return { spec, result, passed };
+      return { spec, result, passed, budgetCapped };
     }
   );
   const wallMs = Math.round(performance.now() - wallStart);
@@ -11069,6 +11126,8 @@ $ ${displayCmd}
   };
   const fullModeTip = '\nTip: omit outputMode (defaults to "compact") for pass/fail checks to preserve failure logs.';
   const fullModeTipBytes = Buffer.byteLength(fullModeTip, "utf8");
+  const timeoutTip = buildTimeoutTip(outcomes, safeBudgetMs);
+  const timeoutTipBytes = Buffer.byteLength(timeoutTip, "utf8");
   const fullPreparedEntries = outputMode === "full" ? outcomes.map(({ spec, result, passed }) => {
     if (!result) {
       return { notRun: true, spec };
@@ -11182,9 +11241,10 @@ $ ${spec.command}
       const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const willTruncateFull = totalRawFullChars > availChars || totalRawFullBytes > availBytes;
-      const canReserveFullTip = willTruncateFull && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
-      const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
-      const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;
+      const canReserveTimeoutTip = timeoutTip.length > 0 && bodyBudget >= 400 + timeoutTip.length && bodyByteBudget >= 400 + timeoutTipBytes;
+      const canReserveFullTip = willTruncateFull && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length + (canReserveTimeoutTip ? timeoutTip.length : 0) && bodyByteBudget >= 400 + fullModeTipBytes + (canReserveTimeoutTip ? timeoutTipBytes : 0);
+      const reserveTipChars = (canReserveFullTip ? fullModeTip.length : 0) + (canReserveTimeoutTip ? timeoutTip.length : 0);
+      const reserveTipBytes = (canReserveFullTip ? fullModeTipBytes : 0) + (canReserveTimeoutTip ? timeoutTipBytes : 0);
       const fullCharBudgets = computeWaterFillBudgets(
         rawEntries.map((e) => e.charSize),
         Math.max(0, availChars - reserveTipChars)
@@ -11387,20 +11447,23 @@ $ ${spec.command}
         if (passShrink.truncated) truncated = true;
       }
     }
-    const appendFullTip = outputMode === "full" && fullModeTruncated && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
+    const appendTimeoutTip = timeoutTip.length > 0 && bodyBudget >= 400 + timeoutTip.length && bodyByteBudget >= 400 + timeoutTipBytes;
+    const appendFullTip = outputMode === "full" && fullModeTruncated && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length + (appendTimeoutTip ? timeoutTip.length : 0) && bodyByteBudget >= 400 + fullModeTipBytes + (appendTimeoutTip ? timeoutTipBytes : 0);
+    const activeTip = `${appendFullTip ? fullModeTip : ""}${appendTimeoutTip ? timeoutTip : ""}`;
+    const activeTipBytes = (appendFullTip ? fullModeTipBytes : 0) + (appendTimeoutTip ? timeoutTipBytes : 0);
     const nonEmptyBlocks = blocks.filter((b) => b.length > 0);
     const rawJoined = nonEmptyBlocks.join(separator);
     const fittedBlocks = fitSectionsToByteBudget(
       nonEmptyBlocks,
-      appendFullTip ? Math.max(0, bodyBudget - fullModeTip.length) : bodyBudget,
-      appendFullTip ? Math.max(0, bodyByteBudget - fullModeTipBytes) : bodyByteBudget,
+      activeTip ? Math.max(0, bodyBudget - activeTip.length) : bodyBudget,
+      activeTip ? Math.max(0, bodyByteBudget - activeTipBytes) : bodyByteBudget,
       separator,
       "head-tail"
     );
     if (fittedBlocks !== rawJoined) truncated = true;
     let assembled = `${summaryHeader}${separator}${fittedBlocks}`;
-    if (appendFullTip && assembled.length + fullModeTip.length <= targetMaxChars && Buffer.byteLength(assembled, "utf8") + fullModeTipBytes <= targetMaxBytes) {
-      assembled = `${assembled}${fullModeTip}`;
+    if (activeTip && assembled.length + activeTip.length <= targetMaxChars && Buffer.byteLength(assembled, "utf8") + activeTipBytes <= targetMaxBytes) {
+      assembled = `${assembled}${activeTip}`;
     }
     let text = truncateWithNotice(assembled, targetMaxChars);
     if (text !== assembled) truncated = true;
@@ -11472,6 +11535,43 @@ ${body}`);
   }
   return `${sections.join("\n\n")}
 `;
+}
+function parseTimeoutSec(val) {
+  if (typeof val !== "number" && typeof val !== "string") return { provided: false };
+  if (typeof val === "string" && val.trim() === "") return { provided: false };
+  const num = Number(val);
+  if (!Number.isFinite(num)) return { provided: false };
+  return {
+    provided: true,
+    clampedSec: Math.max(1, Math.min(MCP_CALL_BUDGET_SEC, Math.trunc(num)))
+  };
+}
+function buildTimeoutTip(outcomes, safeBudgetMs) {
+  const timedOut = outcomes.filter((o) => o.result?.timedOut);
+  if (timedOut.length === 0) return "";
+  const hitDefault = timedOut.some((o) => !o.spec.explicitTimeout && !o.budgetCapped);
+  const hitSharedBudget = timedOut.some((o) => o.budgetCapped);
+  const hitExplicitLong = timedOut.some(
+    (o) => o.spec.explicitTimeout && !o.budgetCapped && o.spec.timeoutMs >= 6e4
+  );
+  const budgetSec = Math.round(safeBudgetMs / 1e3);
+  if (hitDefault && hitSharedBudget) {
+    return `
+Tip: timed-out command(s) hit default 60s timeoutSec or shared ${budgetSec}s MCP call budget; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s) or defer >60s builds/suites to run_command.`;
+  }
+  if (hitDefault) {
+    return `
+Tip: command hit default 60s timeoutSec; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s shared MCP call budget) or defer >60s builds/suites to run_command.`;
+  }
+  if (hitSharedBudget) {
+    return `
+Tip: command hit remaining shared ${budgetSec}s MCP call budget; run fewer slow commands per call or defer slow builds/suites to run_command.`;
+  }
+  if (hitExplicitLong) {
+    return `
+Tip: command hit timeoutSec (max ${MCP_CALL_BUDGET_SEC}s shared MCP call budget); defer >${MCP_CALL_BUDGET_SEC}s builds/suites to run_command.`;
+  }
+  return "";
 }
 function clampInt2(val, min, max, fallback) {
   if (typeof val !== "number" && typeof val !== "string") return fallback;
@@ -14285,11 +14385,28 @@ function hasNonEmptyVerifyArg(verify) {
   }
   return false;
 }
+var RUN_CHECKS_TIMEOUT_HEADER_RE = /^## \[TIMEOUT(?:\s+\d+ms)?\]/m;
+var APPLY_EDITS_VERIFY_TIMING_RE = /(?:^|\n)Verify \[(?:PASS|TIMEOUT|ERROR|FAIL \([^)\n]+\)) in (\d+)ms\]/;
+function describeRunChecksTimeoutArg(rawArgs) {
+  const rawTimeout = rawArgs.timeoutSec;
+  if ((typeof rawTimeout === "number" || typeof rawTimeout === "string" && rawTimeout.trim() !== "") && Number.isFinite(Number(rawTimeout))) {
+    return `timeoutSec=${Math.trunc(Number(rawTimeout))}s`;
+  }
+  if (Array.isArray(rawArgs.commands)) {
+    const hasPerCmd = rawArgs.commands.some((item) => {
+      if (!item || typeof item !== "object") return false;
+      const t = item.timeoutSec;
+      return (typeof t === "number" || typeof t === "string" && t.trim() !== "") && Number.isFinite(Number(t));
+    });
+    if (hasPerCmd) return "per-cmd timeoutSec";
+  }
+  return "default 60s";
+}
 function getEffectiveSlowDurationMs(call, text) {
   if (call.tool !== "apply_edits" || Boolean(call.rawArgs.dryRun)) {
     return call.durationMs;
   }
-  const verifyMatch = /Verify \[[^\]]* in (\d+)ms\]/.exec(text);
+  const verifyMatch = APPLY_EDITS_VERIFY_TIMING_RE.exec(text);
   if (verifyMatch) {
     const verifyMs = Number(verifyMatch[1]);
     return Math.max(
@@ -14508,7 +14625,7 @@ function classifyToolObservation(call, sessionId) {
       });
     }
   }
-  if (call.tool === "run_checks" && /\[TIMEOUT\b/i.test(text)) {
+  if (call.tool === "run_checks" && RUN_CHECKS_TIMEOUT_HEADER_RE.test(text)) {
     events.push({
       signature: "mcp:run_checks:timeout",
       category: "slow",
@@ -14519,7 +14636,7 @@ function classifyToolObservation(call, sessionId) {
       workspace: ws,
       sessionId,
       tool: call.tool,
-      detail: `run_checks timeout after ${Math.round(call.durationMs)}ms`
+      detail: `run_checks timeout after ${Math.round(call.durationMs)}ms (${describeRunChecksTimeoutArg(call.rawArgs)})`
     });
   } else if (call.tool !== "run_checks") {
     const effectiveDurationMs = getEffectiveSlowDurationMs(call, text);
@@ -14804,11 +14921,7 @@ function isSameDir(a, b) {
   const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
-function detectNonWorkspaceCwd(env, currentCwd) {
-  const canonCwd = canonicalizeDirSync(currentCwd);
-  if (path12.parse(canonCwd).root === canonCwd) {
-    return { dir: canonCwd, place: "the filesystem root" };
-  }
+function getHomeCandidates(env) {
   const driveHome = process.platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
   const homes = [env.HOME, env.USERPROFILE, driveHome].map((h) => typeof h === "string" ? h.trim() : "").filter((h) => h && isFullAbsolutePath(h));
   if (homes.length === 0 && env === process.env) {
@@ -14818,7 +14931,33 @@ function detectNonWorkspaceCwd(env, currentCwd) {
     } catch {
     }
   }
-  for (const home of homes) {
+  return homes;
+}
+function expandHomeForCwdCheck(rawPath, env) {
+  const home = getHomeCandidates(env)[0];
+  if (!home) return null;
+  if (rawPath === "~") return home;
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return path12.join(home, rawPath.slice(2));
+  }
+  return null;
+}
+function normalizeFileCwdToDirSync(candidate) {
+  const resolved = path12.resolve(candidate);
+  try {
+    if (fs10.statSync(resolved).isFile()) {
+      return path12.dirname(resolved);
+    }
+  } catch {
+  }
+  return candidate;
+}
+function detectNonWorkspaceCwd(env, currentCwd) {
+  const canonCwd = canonicalizeDirSync(currentCwd);
+  if (path12.parse(canonCwd).root === canonCwd) {
+    return { dir: canonCwd, place: "the filesystem root" };
+  }
+  for (const home of getHomeCandidates(env)) {
     if (home && isSameDir(canonCwd, canonicalizeDirSync(home))) {
       return { dir: canonCwd, place: "the home directory" };
     }
@@ -14869,6 +15008,34 @@ function nearestExistingDirSync(targetPath) {
     }
   }
   return null;
+}
+function findCommonExistingDirSync(dirs) {
+  if (dirs.length === 0) return null;
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  const norm = (segment) => caseInsensitive ? segment.toLowerCase() : segment;
+  const first = path12.resolve(dirs[0]);
+  const firstRoot = path12.parse(first).root;
+  const splitSegments = (dir, root) => {
+    const rest = dir.slice(root.length);
+    return rest ? rest.split(/[\\/]+/).filter(Boolean) : [];
+  };
+  let commonSegments = splitSegments(first, firstRoot);
+  for (let i = 1; i < dirs.length; i++) {
+    const cur = path12.resolve(dirs[i]);
+    const curRoot = path12.parse(cur).root;
+    if (norm(curRoot) !== norm(firstRoot)) {
+      return nearestExistingDirSync(first);
+    }
+    const segs = splitSegments(cur, curRoot);
+    let matchLen = 0;
+    const limit = Math.min(commonSegments.length, segs.length);
+    while (matchLen < limit && norm(commonSegments[matchLen]) === norm(segs[matchLen])) {
+      matchLen++;
+    }
+    commonSegments = commonSegments.slice(0, matchLen);
+  }
+  const candidate = commonSegments.length === 0 ? firstRoot : path12.join(firstRoot, ...commonSegments);
+  return nearestExistingDirSync(candidate) ?? nearestExistingDirSync(first);
 }
 function inferCwdFromExplicitAbsoluteTargets(toolName, args) {
   const absTargets = [];
@@ -14945,11 +15112,8 @@ function inferCwdFromExplicitAbsoluteTargets(toolName, args) {
     }
   }
   if (absTargets.length === 0) return null;
-  for (const target of absTargets) {
-    const dir = nearestExistingDirSync(target);
-    if (dir) return dir;
-  }
-  return null;
+  const existingDirs = absTargets.map(nearestExistingDirSync).filter((dir) => dir !== null);
+  return findCommonExistingDirSync(existingDirs);
 }
 function buildApplyEditsToolDefinition(compat) {
   const preferStringEdits = compat.editsFormat === "string";
@@ -15083,7 +15247,10 @@ function createAgyFastServer(options = {}) {
       if (defaultCwd) {
         return {
           ok: true,
-          value: { ...args, cwd: path12.resolve(defaultCwd, rawCwd) }
+          value: {
+            ...args,
+            cwd: normalizeFileCwdToDirSync(path12.resolve(defaultCwd, rawCwd))
+          }
         };
       }
       const pluginFallbackDir = detectPluginInstallCwd(
@@ -15104,8 +15271,33 @@ function createAgyFastServer(options = {}) {
           error: `Error: 'cwd' must be an absolute workspace path because this host did not report a workspace root via MCP roots/list and the MCP server started in ${nonWorkspace.place} (${nonWorkspace.dir}), which is not a workspace. Received relative cwd: ${JSON.stringify(rawCwd)}.`
         };
       }
+      const resolvedRelative = path12.resolve(getProcessCwd(), rawCwd);
+      const normalized = normalizeFileCwdToDirSync(resolvedRelative);
+      return {
+        ok: true,
+        value: {
+          ...args,
+          cwd: normalized === resolvedRelative ? rawCwd : normalized
+        }
+      };
     }
-    return { ok: true, value: { ...args, cwd: rawCwd } };
+    if (isHomePath) {
+      const expandedHome = expandHomeForCwdCheck(rawCwd, env);
+      if (expandedHome) {
+        const normalized = normalizeFileCwdToDirSync(expandedHome);
+        if (normalized !== expandedHome) {
+          return {
+            ok: true,
+            value: { ...args, cwd: normalized }
+          };
+        }
+      }
+      return { ok: true, value: { ...args, cwd: rawCwd } };
+    }
+    return {
+      ok: true,
+      value: { ...args, cwd: normalizeFileCwdToDirSync(rawCwd) }
+    };
   };
   const server = new McpStdioServer({
     name: "agy-fast",
