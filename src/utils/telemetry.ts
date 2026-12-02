@@ -149,7 +149,7 @@ function describeRunChecksTimeoutArg(rawArgs: Record<string, unknown>): string {
     });
     if (hasPerCmd) return "per-cmd timeoutSec";
   }
-  return "default 60s";
+  return "default 120s";
 }
 
 function getEffectiveSlowDurationMs(

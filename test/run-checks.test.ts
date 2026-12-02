@@ -1456,7 +1456,7 @@ describe("run_checks", () => {
     }
   });
 
-  it("surfaces actionable timeout guidance for default 60s and shared-budget timeouts without bloating short explicit probes", async () => {
+  it("surfaces actionable timeout guidance for default 120s and shared-budget timeouts without bloating short explicit probes", async () => {
     // 1. Command hitting default timeoutSec -> shows timeoutSec / run_command tip (compact & full)
     const defaultCompact = await runChecks(
       {
@@ -1474,7 +1474,7 @@ describe("run_checks", () => {
     assert.match(defaultCompact.text, /## \[TIMEOUT \d+ms\] slow-build/);
     assert.match(
       defaultCompact.text,
-      /Tip: command hit default 60s timeoutSec; set timeoutSec \(up to 150s shared MCP call budget\) or defer >60s builds\/suites to run_command\./,
+      /Tip: command hit default 120s timeoutSec; set timeoutSec \(up to 150s shared MCP call budget\) or defer >120s builds\/suites to run_command\./,
     );
 
     const defaultFull = await runChecks(
@@ -1492,7 +1492,7 @@ describe("run_checks", () => {
     );
     assert.equal(defaultFull.isError, false);
     assert.match(defaultFull.text, /## \[TIMEOUT\] slow-build/);
-    assert.match(defaultFull.text, /Tip: command hit default 60s timeoutSec/);
+    assert.match(defaultFull.text, /Tip: command hit default 120s timeoutSec/);
 
     // 2. Command capped by shared MCP call budget -> shows shared budget tip
     const budgetCapped = await runChecks(

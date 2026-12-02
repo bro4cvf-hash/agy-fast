@@ -34,6 +34,8 @@ import {
 } from "../utils/output-filter.js";
 import { reserveSpill } from "../utils/spill.js";
 
+export const DEFAULT_RUN_CHECKS_TIMEOUT_SEC = 120;
+
 export interface CheckCommandSpec {
   name?: string;
   command: string;
@@ -317,7 +319,8 @@ export async function runChecks(
 
   const concurrency = clampInt(input.concurrency, 1, 8, 4);
   const parsedDefaultTimeout = parseTimeoutSec(input.timeoutSec);
-  const defaultTimeoutSec = parsedDefaultTimeout.clampedSec ?? 60;
+  const defaultTimeoutSec =
+    parsedDefaultTimeout.clampedSec ?? DEFAULT_RUN_CHECKS_TIMEOUT_SEC;
   const fallbackDefaultTimeoutMs =
     testHooks?.defaultTimeoutMs !== undefined &&
     Number.isFinite(testHooks.defaultTimeoutMs) &&
@@ -1062,10 +1065,10 @@ function buildTimeoutTip(outcomes: CheckRunOutcome[], safeBudgetMs: number): str
   const budgetSec = Math.round(safeBudgetMs / 1000);
 
   if (hitDefault && hitSharedBudget) {
-    return `\nTip: timed-out command(s) hit default 60s timeoutSec or shared ${budgetSec}s MCP call budget; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s) or defer >60s builds/suites to run_command.`;
+    return `\nTip: timed-out command(s) hit default ${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s timeoutSec or shared ${budgetSec}s MCP call budget; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s) or defer >${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s builds/suites to run_command.`;
   }
   if (hitDefault) {
-    return `\nTip: command hit default 60s timeoutSec; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s shared MCP call budget) or defer >60s builds/suites to run_command.`;
+    return `\nTip: command hit default ${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s timeoutSec; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s shared MCP call budget) or defer >${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s builds/suites to run_command.`;
   }
   if (hitSharedBudget) {
     return `\nTip: command hit remaining shared ${budgetSec}s MCP call budget; run fewer slow commands per call or defer slow builds/suites to run_command.`;

@@ -1109,16 +1109,16 @@ describe("agy-fast evolution feedback system", () => {
     await observer.flush();
     await assert.rejects(fs.stat(getFeedbackStorePath(tmpRepo)));
 
-    // 2. Real default-60s timeout header -> emits mcp:run_checks:timeout with default 60s label
+    // 2. Real default-120s timeout header -> emits mcp:run_checks:timeout with default 120s label
     observer.observe({
       tool: "run_checks",
       rawArgs: { commands: ["npm run build", "npm test"] },
       workspaceDir: "/work/demo",
       result: {
-        text: "Checks: 1/2 passed, 1 failed (wall: 60185ms)\n\n- [PASS 200ms] test (`npm test`): OK\n\n## [TIMEOUT 60120ms] build\n$ npm run build\nTIMED OUT",
+        text: "Checks: 1/2 passed, 1 failed (wall: 120185ms)\n\n- [PASS 200ms] test (`npm test`): OK\n\n## [TIMEOUT 120120ms] build\n$ npm run build\nTIMED OUT",
         isError: false,
       },
-      durationMs: 60185,
+      durationMs: 120185,
     });
 
     // 3. Real explicit timeoutSec timeout -> records explicit timeoutSec in detail
@@ -1138,7 +1138,7 @@ describe("agy-fast evolution feedback system", () => {
     const timeoutItem = store.items["mcp:run_checks:timeout"];
     assert.ok(timeoutItem, "Expected mcp:run_checks:timeout item");
     assert.equal(timeoutItem.count, 2);
-    assert.match(timeoutItem.evidence[0]!.detail, /run_checks timeout after 60185ms \(default 60s\)/);
+    assert.match(timeoutItem.evidence[0]!.detail, /run_checks timeout after 120185ms \(default 120s\)/);
     assert.match(timeoutItem.evidence[1]!.detail, /run_checks timeout after 12100ms \(timeoutSec=12s\)/);
   });
 

@@ -994,7 +994,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "run_checks",
       description:
-        `Batch >=2 independent non-interactive shell commands concurrently (1 short cmd: run_command). Windows auto-routes .ps1/PowerShell syntax; shell overrides (auto|powershell|pwsh|cmd). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps stdout. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget (unstarted cmds marked not run). Abs cwd if no roots/list; command.cwd overrides; name is label. maxChars=8000 (8800B max).`,
+        `Batch >=2 independent non-interactive shell commands concurrently (1 short cmd: run_command). Windows auto-routes .ps1/PowerShell syntax; shell overrides (auto|powershell|pwsh|cmd). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps stdout. concurrency=4, timeoutSec=120, shared ${MCP_CALL_BUDGET_SEC}s budget (unstarted cmds marked not run). Abs cwd if no roots/list; command.cwd overrides; name is label. maxChars=8000 (8800B max).`,
       inputSchema: {
         type: "object",
         properties: {

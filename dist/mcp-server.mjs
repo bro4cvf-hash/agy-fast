@@ -10793,6 +10793,7 @@ async function runQuickOutline(input) {
 // src/tools/run-checks.ts
 import { promises as fs5 } from "node:fs";
 import { performance } from "node:perf_hooks";
+var DEFAULT_RUN_CHECKS_TIMEOUT_SEC = 120;
 var VALID_SHELL_PREFERENCES = /* @__PURE__ */ new Set(["auto", "powershell", "pwsh", "cmd"]);
 function parseShellPreference(raw, fieldLabel) {
   if (raw === void 0 || raw === null) {
@@ -10980,7 +10981,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3, testHooks)
   }
   const concurrency = clampInt2(input.concurrency, 1, 8, 4);
   const parsedDefaultTimeout = parseTimeoutSec(input.timeoutSec);
-  const defaultTimeoutSec = parsedDefaultTimeout.clampedSec ?? 60;
+  const defaultTimeoutSec = parsedDefaultTimeout.clampedSec ?? DEFAULT_RUN_CHECKS_TIMEOUT_SEC;
   const fallbackDefaultTimeoutMs = testHooks?.defaultTimeoutMs !== void 0 && Number.isFinite(testHooks.defaultTimeoutMs) && testHooks.defaultTimeoutMs > 0 ? Math.trunc(testHooks.defaultTimeoutMs) : defaultTimeoutSec * 1e3;
   const outputMode = input.outputMode === "full" ? "full" : "compact";
   const maxChars = clampInt2(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8e3);
@@ -11564,11 +11565,11 @@ function buildTimeoutTip(outcomes, safeBudgetMs) {
   const budgetSec = Math.round(safeBudgetMs / 1e3);
   if (hitDefault && hitSharedBudget) {
     return `
-Tip: timed-out command(s) hit default 60s timeoutSec or shared ${budgetSec}s MCP call budget; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s) or defer >60s builds/suites to run_command.`;
+Tip: timed-out command(s) hit default ${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s timeoutSec or shared ${budgetSec}s MCP call budget; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s) or defer >${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s builds/suites to run_command.`;
   }
   if (hitDefault) {
     return `
-Tip: command hit default 60s timeoutSec; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s shared MCP call budget) or defer >60s builds/suites to run_command.`;
+Tip: command hit default ${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s timeoutSec; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s shared MCP call budget) or defer >${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s builds/suites to run_command.`;
   }
   if (hitSharedBudget) {
     return `
@@ -14407,7 +14408,7 @@ function describeRunChecksTimeoutArg(rawArgs) {
     });
     if (hasPerCmd) return "per-cmd timeoutSec";
   }
-  return "default 60s";
+  return "default 120s";
 }
 function getEffectiveSlowDurationMs(call, text) {
   if (call.tool !== "apply_edits" || Boolean(call.rawArgs.dryRun)) {
@@ -15521,7 +15522,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "run_checks",
-        description: `Batch >=2 independent non-interactive shell commands concurrently (1 short cmd: run_command). Windows auto-routes .ps1/PowerShell syntax; shell overrides (auto|powershell|pwsh|cmd). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps stdout. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget (unstarted cmds marked not run). Abs cwd if no roots/list; command.cwd overrides; name is label. maxChars=8000 (8800B max).`,
+        description: `Batch >=2 independent non-interactive shell commands concurrently (1 short cmd: run_command). Windows auto-routes .ps1/PowerShell syntax; shell overrides (auto|powershell|pwsh|cmd). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps stdout. concurrency=4, timeoutSec=120, shared ${MCP_CALL_BUDGET_SEC}s budget (unstarted cmds marked not run). Abs cwd if no roots/list; command.cwd overrides; name is label. maxChars=8000 (8800B max).`,
         inputSchema: {
           type: "object",
           properties: {
