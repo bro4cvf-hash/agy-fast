@@ -390,6 +390,41 @@ describe("analyzeTranscriptLines bypass:serial-commands non-batchable filtering"
       ["bypass:serial-commands"],
     );
   });
+
+  it("ignores ERROR and CANCELED steps for bypass:serial-commands", () => {
+    const failedSteps = [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "run two" }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "ERROR",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: "git status", WaitMsBeforeAsync: 5000 } },
+          { name: "run_command", args: { CommandLine: "git diff", WaitMsBeforeAsync: 5000 } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "CANCELED",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: "npm test", WaitMsBeforeAsync: 10000 } },
+          { name: "run_command", args: { CommandLine: "npm run lint", WaitMsBeforeAsync: 10000 } },
+        ],
+      }),
+    ].join("\n");
+
+    const res = analyzeTranscriptLines(failedSteps, {
+      lastStepIndex: -1,
+      sessionId: "conv-failed-cmds",
+      workspaceDir: "e:/repo",
+    });
+
+    assert.equal(
+      res.events.some((e) => e.signature === "bypass:serial-commands"),
+      false,
+    );
+  });
 });
 
 describe("analyzeTranscriptLines bypass:parallel-duplicate:apply_edits cwd packing", () => {

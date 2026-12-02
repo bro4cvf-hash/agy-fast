@@ -3516,6 +3516,13 @@ function hasOverlappingMatch(content, target, offset, limitEnd) {
   const next = content.indexOf(target, offset + 1);
   return next !== -1 && next + target.length <= limitEnd;
 }
+function formatMissingTargetHint(wsHint, snippetHint, fallbackHint) {
+  if (wsHint) return `${wsHint}${snippetHint}`;
+  if (snippetHint) {
+    return ` Copy exact current target from the closest match below (or check 'path'):${snippetHint}`;
+  }
+  return fallbackHint;
+}
 function planHunksForContent(normalizedContent, hunks, displayPath) {
   const lineStarts = computeLineStarts(normalizedContent);
   if (normalizedContent.length > 0 && lineStarts.at(-1) === normalizedContent.length) {
@@ -3693,7 +3700,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
           } else {
             snippetHint = formatNearbyLines(fileLines, hunk.startLine, hunk.endLine);
           }
-          hint = wsHint ? `${wsHint}${snippetHint}` : `${hint}${snippetHint}`;
+          hint = formatMissingTargetHint(wsHint, snippetHint, hint);
         }
       } else {
         const fileLines = getFileLines();
@@ -3713,7 +3720,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
           void 0,
           trimmedFileLines
         );
-        hint = wsHint ? `${wsHint}${snippetHint}` : `${hint}${snippetHint}`;
+        hint = formatMissingTargetHint(wsHint, snippetHint, hint);
       }
       errors.push(
         `${displayPath} hunk #${idx + 1}: target text not found${rangeNote}.${hint}`
@@ -14419,7 +14426,12 @@ function getEffectiveSlowDurationMs(call, text) {
   }
   return call.durationMs;
 }
-function classifyToolObservation(call, sessionId) {
+function hasApplyEditsRecoveryHint(text) {
+  return /Exact match found outside range|Whitespace mismatch|Closest match near line|exceeds file length/.test(
+    text
+  );
+}
+function classifyToolObservation(call, sessionId, sessionState) {
   const events = [];
   const ws = call.workspaceDir;
   if (call.thrownError !== void 0) {
@@ -14457,18 +14469,26 @@ function classifyToolObservation(call, sessionId) {
         detail: sanitizeDetail(text, 140)
       });
     } else if (call.tool === "apply_edits" && /target text not found/i.test(text)) {
-      events.push({
-        signature: "mcp:apply_edits:target-not-found",
-        category: "edit_mismatch",
-        severity: "medium",
-        title: "apply_edits target text mismatch",
-        summary: "apply_edits failed to locate target text (stale snippet, indentation drift, or wrong line bounds).",
-        suggestedAction: "Inspect fuzzy/drift hint quality and line-bound recovery in src/tools/apply-edits.ts.",
-        workspace: ws,
-        sessionId,
-        tool: call.tool,
-        detail: extractApplyEditsErrorDetail(text)
-      });
+      const hasRecoveryHint = hasApplyEditsRecoveryHint(text);
+      let shouldEmit = !hasRecoveryHint || !sessionState;
+      if (hasRecoveryHint && sessionState) {
+        sessionState.targetNotFoundWithHintCount += 1;
+        shouldEmit = sessionState.targetNotFoundWithHintCount >= 2;
+      }
+      if (shouldEmit) {
+        events.push({
+          signature: "mcp:apply_edits:target-not-found",
+          category: "edit_mismatch",
+          severity: "medium",
+          title: "apply_edits target text mismatch",
+          summary: "apply_edits failed to locate target text (stale snippet, indentation drift, or wrong line bounds).",
+          suggestedAction: "Inspect fuzzy/drift hint quality and line-bound recovery in src/tools/apply-edits.ts.",
+          workspace: ws,
+          sessionId,
+          tool: call.tool,
+          detail: extractApplyEditsErrorDetail(text)
+        });
+      }
     } else if (call.tool === "apply_edits" && /matched \d+ (?:locations|times)|ambiguous/i.test(text)) {
       events.push({
         signature: "mcp:apply_edits:ambiguous-target",
@@ -14696,6 +14716,9 @@ function classifyToolObservation(call, sessionId) {
 }
 function createMcpTelemetryObserver(options) {
   const sessionId = options?.sessionId || `mcp-${crypto3.randomBytes(4).toString("hex")}`;
+  const sessionState = {
+    targetNotFoundWithHintCount: 0
+  };
   let queue = Promise.resolve();
   const observe = (call) => {
     try {
@@ -14705,7 +14728,7 @@ function createMcpTelemetryObserver(options) {
         explicitRepoDir: options?.explicitRepoDir
       });
       if (!repoDir) return;
-      const events = classifyToolObservation(call, sessionId);
+      const events = classifyToolObservation(call, sessionId, sessionState);
       if (events.length === 0) return;
       queue = queue.then(async () => {
         await recordFeedbackEvents(repoDir, events);

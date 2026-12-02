@@ -66,7 +66,7 @@ function isNonBatchableRunCommand(tc: TranscriptToolCall): boolean {
   const waitMs = parseTranscriptNumber(
     tc.args?.WaitMsBeforeAsync ?? tc.args?.waitMsBeforeAsync,
   );
-  if (waitMs !== null && waitMs > 0 && waitMs <= 500) {
+  if (waitMs !== null && waitMs >= 0 && waitMs <= 500) {
     return true;
   }
 
@@ -375,7 +375,7 @@ export function analyzeTranscriptLines(
           }
         } else if (rawName === "run_command") {
           stepExecutedCommand = true;
-          if (!isNonBatchableRunCommand(tc)) {
+          if (!step.isFailed && !isNonBatchableRunCommand(tc)) {
             stepCommands++;
           }
         }

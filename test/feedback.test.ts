@@ -1141,4 +1141,43 @@ describe("agy-fast evolution feedback system", () => {
     assert.match(timeoutItem.evidence[0]!.detail, /run_checks timeout after 60185ms \(default 60s\)/);
     assert.match(timeoutItem.evidence[1]!.detail, /run_checks timeout after 12100ms \(timeoutSec=12s\)/);
   });
+
+  it("suppresses a single hinted target-not-found in a session and emits on repeated hinted misses", async () => {
+    const observer = createMcpTelemetryObserver({
+      env: { AGY_FAST_FEEDBACK: "on", AGY_FAST_FEEDBACK_REPO: tmpRepo },
+      sessionId: "edit-mismatch-hinted-sess",
+    });
+
+    // Hit #1 with Closest match hint -> suppressed (normal recovered typo)
+    observer.observe({
+      tool: "apply_edits",
+      rawArgs: { edits: [] },
+      workspaceDir: "/work/app-hinted",
+      result: {
+        text: "src/a.ts hunk #1: target text not found. Copy exact current target from the closest match below (or check 'path'):\n  Closest match near line 10 (lines 8-14):\n    10: const x = 1;",
+        isError: true,
+      },
+      durationMs: 20,
+    });
+    await observer.flush();
+    await assert.rejects(fs.stat(getFeedbackStorePath(tmpRepo)));
+
+    // Hit #2 with hint in the same session -> emits mcp:apply_edits:target-not-found
+    observer.observe({
+      tool: "apply_edits",
+      rawArgs: { edits: [] },
+      workspaceDir: "/work/app-hinted",
+      result: {
+        text: "src/a.ts hunk #1: target text not found. Whitespace mismatch at L10: indentation width mismatch.",
+        isError: true,
+      },
+      durationMs: 18,
+    });
+    await observer.flush();
+
+    const store = await readFeedbackStore(tmpRepo);
+    const item = store.items["mcp:apply_edits:target-not-found"];
+    assert.ok(item, "Expected mcp:apply_edits:target-not-found after repeated hinted miss");
+    assert.equal(item.count, 1);
+  });
 });

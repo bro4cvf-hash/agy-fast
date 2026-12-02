@@ -740,6 +740,18 @@ function hasOverlappingMatch(
   return next !== -1 && next + target.length <= limitEnd;
 }
 
+function formatMissingTargetHint(
+  wsHint: string,
+  snippetHint: string,
+  fallbackHint: string,
+): string {
+  if (wsHint) return `${wsHint}${snippetHint}`;
+  if (snippetHint) {
+    return ` Copy exact current target from the closest match below (or check 'path'):${snippetHint}`;
+  }
+  return fallbackHint;
+}
+
 function planHunksForContent(
   normalizedContent: string,
   hunks: EditHunk[],
@@ -984,7 +996,7 @@ function planHunksForContent(
           } else {
             snippetHint = formatNearbyLines(fileLines, hunk.startLine, hunk.endLine);
           }
-          hint = wsHint ? `${wsHint}${snippetHint}` : `${hint}${snippetHint}`;
+          hint = formatMissingTargetHint(wsHint, snippetHint, hint);
         }
       } else {
         const fileLines = getFileLines();
@@ -1005,7 +1017,7 @@ function planHunksForContent(
           undefined,
           trimmedFileLines,
         );
-        hint = wsHint ? `${wsHint}${snippetHint}` : `${hint}${snippetHint}`;
+        hint = formatMissingTargetHint(wsHint, snippetHint, hint);
       }
       errors.push(
         `${displayPath} hunk #${idx + 1}: target text not found${rangeNote}.${hint}`,

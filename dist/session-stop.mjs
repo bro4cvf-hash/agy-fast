@@ -936,7 +936,7 @@ function isNonBatchableRunCommand(tc) {
   const waitMs = parseTranscriptNumber(
     tc.args?.WaitMsBeforeAsync ?? tc.args?.waitMsBeforeAsync
   );
-  if (waitMs !== null && waitMs > 0 && waitMs <= 500) {
+  if (waitMs !== null && waitMs >= 0 && waitMs <= 500) {
     return true;
   }
   const notifyTimeoutSec = parseTranscriptNumber(
@@ -1156,7 +1156,7 @@ function analyzeTranscriptLines(rawText, options) {
           }
         } else if (rawName === "run_command") {
           stepExecutedCommand = true;
-          if (!isNonBatchableRunCommand(tc)) {
+          if (!step.isFailed && !isNonBatchableRunCommand(tc)) {
             stepCommands++;
           }
         }

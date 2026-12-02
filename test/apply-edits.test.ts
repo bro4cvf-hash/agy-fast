@@ -3548,7 +3548,9 @@ describe("apply_edits", () => {
     });
     const scanMs = performance.now() - t0;
     assert.equal(missRes.isError, true);
+    assert.match(missRes.text, /Copy exact current target from the closest match below/);
     assert.match(missRes.text, /Closest match near line 15002/);
+    assert.doesNotMatch(missRes.text, /Re-read the file/);
     assert.ok(scanMs < 400, `Expected bounded closest-match scan (<400ms), took ${scanMs.toFixed(1)}ms`);
 
     // Verify timeout tip: default verify timeout shows tip; explicit verifyTimeoutSec does not

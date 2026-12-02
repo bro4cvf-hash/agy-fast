@@ -173,9 +173,20 @@ function getEffectiveSlowDurationMs(
   return call.durationMs;
 }
 
+interface SessionTelemetryState {
+  targetNotFoundWithHintCount: number;
+}
+
+function hasApplyEditsRecoveryHint(text: string): boolean {
+  return /Exact match found outside range|Whitespace mismatch|Closest match near line|exceeds file length/.test(
+    text,
+  );
+}
+
 function classifyToolObservation(
   call: ToolCallObservation,
   sessionId: string,
+  sessionState?: SessionTelemetryState,
 ): FeedbackEventInput[] {
   const events: FeedbackEventInput[] = [];
   const ws = call.workspaceDir;
@@ -226,20 +237,28 @@ function classifyToolObservation(
         detail: sanitizeDetail(text, 140),
       });
     } else if (call.tool === "apply_edits" && /target text not found/i.test(text)) {
-      events.push({
-        signature: "mcp:apply_edits:target-not-found",
-        category: "edit_mismatch",
-        severity: "medium",
-        title: "apply_edits target text mismatch",
-        summary:
-          "apply_edits failed to locate target text (stale snippet, indentation drift, or wrong line bounds).",
-        suggestedAction:
-          "Inspect fuzzy/drift hint quality and line-bound recovery in src/tools/apply-edits.ts.",
-        workspace: ws,
-        sessionId,
-        tool: call.tool,
-        detail: extractApplyEditsErrorDetail(text),
-      });
+      const hasRecoveryHint = hasApplyEditsRecoveryHint(text);
+      let shouldEmit = !hasRecoveryHint || !sessionState;
+      if (hasRecoveryHint && sessionState) {
+        sessionState.targetNotFoundWithHintCount += 1;
+        shouldEmit = sessionState.targetNotFoundWithHintCount >= 2;
+      }
+      if (shouldEmit) {
+        events.push({
+          signature: "mcp:apply_edits:target-not-found",
+          category: "edit_mismatch",
+          severity: "medium",
+          title: "apply_edits target text mismatch",
+          summary:
+            "apply_edits failed to locate target text (stale snippet, indentation drift, or wrong line bounds).",
+          suggestedAction:
+            "Inspect fuzzy/drift hint quality and line-bound recovery in src/tools/apply-edits.ts.",
+          workspace: ws,
+          sessionId,
+          tool: call.tool,
+          detail: extractApplyEditsErrorDetail(text),
+        });
+      }
     } else if (
       call.tool === "apply_edits" &&
       /matched \d+ (?:locations|times)|ambiguous/i.test(text)
@@ -523,6 +542,9 @@ export function createMcpTelemetryObserver(options?: {
 }): McpTelemetryObserver {
   const sessionId =
     options?.sessionId || `mcp-${crypto.randomBytes(4).toString("hex")}`;
+  const sessionState: SessionTelemetryState = {
+    targetNotFoundWithHintCount: 0,
+  };
   let queue: Promise<void> = Promise.resolve();
 
   const observe = (call: ToolCallObservation): void => {
@@ -534,7 +556,7 @@ export function createMcpTelemetryObserver(options?: {
       });
       if (!repoDir) return;
 
-      const events = classifyToolObservation(call, sessionId);
+      const events = classifyToolObservation(call, sessionId, sessionState);
       if (events.length === 0) return;
 
       queue = queue
