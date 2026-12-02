@@ -13143,6 +13143,33 @@ function extractApplyEditsErrorDetail(text) {
   }
   return sanitizeDetail(text, 140);
 }
+function hasNonEmptyVerifyArg(verify) {
+  if (typeof verify === "string") {
+    return verify.trim().length > 0;
+  }
+  if (typeof verify === "object" && verify !== null) {
+    const cmd = verify.command;
+    return typeof cmd === "string" && cmd.trim().length > 0;
+  }
+  return false;
+}
+function getEffectiveSlowDurationMs(call, text) {
+  if (call.tool !== "apply_edits" || Boolean(call.rawArgs.dryRun)) {
+    return call.durationMs;
+  }
+  const verifyMatch = /Verify \[[^\]]* in (\d+)ms\]/.exec(text);
+  if (verifyMatch) {
+    const verifyMs = Number(verifyMatch[1]);
+    return Math.max(
+      0,
+      call.durationMs - (Number.isFinite(verifyMs) ? verifyMs : 0)
+    );
+  }
+  if (hasNonEmptyVerifyArg(call.rawArgs.verify)) {
+    return void 0;
+  }
+  return call.durationMs;
+}
 function classifyToolObservation(call, sessionId) {
   const events = [];
   const ws = call.workspaceDir;
@@ -13362,19 +13389,22 @@ function classifyToolObservation(call, sessionId) {
       tool: call.tool,
       detail: `run_checks timeout after ${Math.round(call.durationMs)}ms`
     });
-  } else if (call.tool !== "run_checks" && call.durationMs >= SLOW_TOOL_THRESHOLD_MS) {
-    events.push({
-      signature: `mcp:${call.tool}:slow`,
-      category: "slow",
-      severity: "medium",
-      title: `${call.tool} slow execution (>=${SLOW_TOOL_THRESHOLD_MS}ms)`,
-      summary: `'${call.tool}' took ${Math.round(call.durationMs)}ms to respond.`,
-      suggestedAction: `Profile hot paths or add tighter bounds/caching in ${call.tool}.`,
-      workspace: ws,
-      sessionId,
-      tool: call.tool,
-      detail: `duration ${Math.round(call.durationMs)}ms`
-    });
+  } else if (call.tool !== "run_checks") {
+    const effectiveDurationMs = getEffectiveSlowDurationMs(call, text);
+    if (effectiveDurationMs !== void 0 && effectiveDurationMs >= SLOW_TOOL_THRESHOLD_MS) {
+      events.push({
+        signature: `mcp:${call.tool}:slow`,
+        category: "slow",
+        severity: "medium",
+        title: `${call.tool} slow execution (>=${SLOW_TOOL_THRESHOLD_MS}ms)`,
+        summary: `'${call.tool}' took ${Math.round(effectiveDurationMs)}ms to respond.`,
+        suggestedAction: `Profile hot paths or add tighter bounds/caching in ${call.tool}.`,
+        workspace: ws,
+        sessionId,
+        tool: call.tool,
+        detail: `duration ${Math.round(effectiveDurationMs)}ms`
+      });
+    }
   }
   if (call.tool === "quick_outline" || call.tool === "read_slices") {
     const unsupported = /* @__PURE__ */ new Set();
@@ -13822,7 +13852,7 @@ function buildApplyEditsToolDefinition(compat) {
       required: ["path"]
     }
   };
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd works for external dirs / no roots/list.`;
   return {
     name: "apply_edits",
     description: preferStringEdits ? baseDesc : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,
@@ -14021,7 +14051,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "batch_search",
-        description: "Pack ALL same-turn queries into 1 call (never parallel batch_search): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git. Abs cwd if no roots/list. path rel/abs; glob/fileType filter; maxDepth (1=top); noIgnore skips gitignore/build filters; multiline spans lines. Defaults: content, caseSensitive=true, contextLines=0, maxChars=8500 (8800B max); glob sortBy=path.",
+        description: "Pack ALL queries (multi-repo/dir too) into 1 call via per-query abs path (never parallel batch_search by cwd): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git. Abs cwd if no roots/list; glob/fileType filter; maxDepth (1=top); noIgnore skips gitignore; multiline spans lines. Defaults: content, caseSensitive=true, contextLines=0, maxChars=8500 (8800B max); glob sortBy=path.",
         inputSchema: {
           type: "object",
           properties: {

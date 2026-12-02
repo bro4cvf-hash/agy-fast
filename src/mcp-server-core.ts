@@ -534,7 +534,7 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd works for external dirs / no roots/list.`;
 
   return {
     name: "apply_edits",
@@ -768,7 +768,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Pack ALL same-turn queries into 1 call (never parallel batch_search): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git. Abs cwd if no roots/list. path rel/abs; glob/fileType filter; maxDepth (1=top); noIgnore skips gitignore/build filters; multiline spans lines. Defaults: content, caseSensitive=true, contextLines=0, maxChars=8500 (8800B max); glob sortBy=path.",
+        "Pack ALL queries (multi-repo/dir too) into 1 call via per-query abs path (never parallel batch_search by cwd): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git. Abs cwd if no roots/list; glob/fileType filter; maxDepth (1=top); noIgnore skips gitignore; multiline spans lines. Defaults: content, caseSensitive=true, contextLines=0, maxChars=8500 (8800B max); glob sortBy=path.",
       inputSchema: {
         type: "object",
         properties: {

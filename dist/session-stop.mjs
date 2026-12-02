@@ -904,6 +904,8 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
 // src/utils/stop-analyzer.ts
 import { promises as fs4 } from "node:fs";
 var EAGER_AGY_FAST_RE = /^mcp_agy-fast(?:_[a-z0-9-]+)*_(batch_search|apply_edits|read_slices|quick_outline|run_checks)$/i;
+var ARTIFACT_BRAIN_RE = /(?:^|\/)\.gemini\/antigravity\/brain\/[^/]+\/+(.+)$/i;
+var SCRATCH_SEGMENT_RE = /(?:^|\/)scratch(?:\/|$)/i;
 function unwrapTranscriptArgString(raw) {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
@@ -918,6 +920,19 @@ function unwrapTranscriptArgString(raw) {
 }
 function isDaemonRunCommand(tc) {
   return tc.args?.IsDaemon === true || tc.args?.isDaemon === true || unwrapTranscriptArgString(tc.args?.IsDaemon ?? tc.args?.isDaemon).toLowerCase() === "true";
+}
+function isArtifactToolCall(tc) {
+  const args = tc.args;
+  if (!args || typeof args !== "object") return false;
+  const meta = args.ArtifactMetadata ?? args.artifactMetadata;
+  if (meta) return true;
+  const rawPath = args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.FilePath ?? args.filePath;
+  const normalized = unwrapTranscriptArgString(rawPath).replace(/\\/g, "/");
+  if (!normalized) return false;
+  const match = ARTIFACT_BRAIN_RE.exec(normalized);
+  if (!match) return false;
+  const relativeUnderBrainId = match[1] ?? "";
+  return !SCRATCH_SEGMENT_RE.test(relativeUnderBrainId);
 }
 function resolveAgyFastCanonicalTool(tc) {
   const name = typeof tc.name === "string" ? tc.name.trim() : "";
@@ -1031,7 +1046,9 @@ function analyzeTranscriptLines(rawText, options) {
       for (const tc of stepCalls) {
         const rawName = typeof tc.name === "string" ? tc.name.trim() : "";
         if (rawName === "edit_file" || rawName === "write_file") {
-          serialEdits++;
+          if (!isArtifactToolCall(tc)) {
+            serialEdits++;
+          }
         } else if (rawName === "run_command" && !isDaemonRunCommand(tc)) {
           stepCommands++;
         }

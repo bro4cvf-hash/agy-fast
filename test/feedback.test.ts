@@ -960,4 +960,86 @@ describe("agy-fast evolution feedback system", () => {
     assert.equal(spill.severity, "medium");
     assert.match(spill.evidence[0]!.detail, /2 cmd\(s\); mode=compact; all-pass/);
   });
+
+  it("excludes apply_edits inline verify duration from slow threshold", async () => {
+    const observer = createMcpTelemetryObserver({
+      env: { AGY_FAST_FEEDBACK: "on", AGY_FAST_FEEDBACK_REPO: tmpRepo },
+      sessionId: "apply-edits-slow-1",
+    });
+
+    // 1. Total 7700ms with 7550ms verify -> effective 150ms -> should NOT emit slow
+    observer.observe({
+      tool: "apply_edits",
+      rawArgs: { edits: [], verify: "npm run typecheck" },
+      workspaceDir: "/work/demo",
+      result: {
+        text: "Applied 1 edit.\n\nVerify [PASS in 7550ms] `npm run typecheck`:\nOK",
+        isError: false,
+      },
+      durationMs: 7700,
+    });
+
+    // 2. Verify supplied without dryRun and no Verify timing in text -> skip slow
+    observer.observe({
+      tool: "apply_edits",
+      rawArgs: { edits: [], verify: { command: "npm run typecheck" } },
+      workspaceDir: "/work/demo",
+      result: {
+        text: "Applied 1 edit.",
+        isError: false,
+      },
+      durationMs: 6000,
+    });
+    await observer.flush();
+    await assert.rejects(fs.stat(getFeedbackStorePath(tmpRepo)));
+
+    // 3. Total 5000ms with 200ms verify -> effective 4800ms -> DOES emit slow with 4800ms detail
+    observer.observe({
+      tool: "apply_edits",
+      rawArgs: { edits: [], verify: "npm run lint" },
+      workspaceDir: "/work/demo",
+      result: {
+        text: "Applied 1 edit.\n\nVerify [PASS in 200ms] `npm run lint`:\nOK",
+        isError: false,
+      },
+      durationMs: 5000,
+    });
+    await observer.flush();
+
+    let store = await readFeedbackStore(tmpRepo);
+    let slow = store.items["mcp:apply_edits:slow"];
+    assert.ok(slow, "Expected mcp:apply_edits:slow when non-verify duration >= 4000ms");
+    assert.equal(slow.count, 1);
+    assert.match(slow.evidence[0]!.detail, /duration 4800ms/);
+
+    // 4. Without verify taking 4500ms -> DOES emit slow
+    observer.observe({
+      tool: "apply_edits",
+      rawArgs: { edits: [] },
+      workspaceDir: "/work/demo",
+      result: {
+        text: "Applied 1 edit.",
+        isError: false,
+      },
+      durationMs: 4500,
+    });
+
+    // 5. dryRun: true with verify taking 4500ms -> DOES emit slow
+    observer.observe({
+      tool: "apply_edits",
+      rawArgs: { edits: [], verify: "npm run typecheck", dryRun: true },
+      workspaceDir: "/work/demo",
+      result: {
+        text: "Dry-run: 1 edit.",
+        isError: false,
+      },
+      durationMs: 4500,
+    });
+    await observer.flush();
+
+    store = await readFeedbackStore(tmpRepo);
+    slow = store.items["mcp:apply_edits:slow"];
+    assert.ok(slow);
+    assert.equal(slow.count, 3);
+  });
 });

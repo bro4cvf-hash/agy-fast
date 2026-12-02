@@ -1972,4 +1972,53 @@ describe("batch_search", () => {
       await fs.rm(scale2Dir, { recursive: true, force: true });
     }
   });
+
+  it("packs cross-repo/multi-dir queries (text, glob, fuzzy, git) into ONE batch_search call via per-query absolute path", async () => {
+    const baseCwd = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-xrepo-base-"));
+    const extRepoA = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-xrepo-a-"));
+    const extRepoB = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-xrepo-b-"));
+    try {
+      await fs.writeFile(path.join(extRepoA, "alpha.ts"), "export const ALPHA_NEEDLE = 1;\n", "utf8");
+      execFileSync("git", ["init", "-q"], { cwd: extRepoA });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: extRepoA });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: extRepoA });
+      execFileSync("git", ["add", "alpha.ts"], { cwd: extRepoA });
+      execFileSync("git", ["commit", "-q", "-m", "repo-a commit"], { cwd: extRepoA });
+
+      await fs.writeFile(path.join(extRepoB, "beta.ts"), "export const BETA_NEEDLE = 2;\n", "utf8");
+      execFileSync("git", ["init", "-q"], { cwd: extRepoB });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: extRepoB });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: extRepoB });
+      execFileSync("git", ["add", "beta.ts"], { cwd: extRepoB });
+      execFileSync("git", ["commit", "-q", "-m", "repo-b commit"], { cwd: extRepoB });
+
+      for (const forceNodeFallback of [false, true]) {
+        const res = await runBatchSearch(
+          {
+            cwd: baseCwd,
+            queries: [
+              { type: "text", pattern: "ALPHA_NEEDLE", path: extRepoA },
+              { type: "glob", pattern: "*.ts", path: extRepoB },
+              { type: "fuzzy", pattern: "beta", path: extRepoB },
+              { type: "git", pattern: "log -1 --oneline", path: extRepoA },
+              { type: "git", pattern: "log -1 --oneline", path: extRepoB },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(res.isError, false);
+        const sections = res.text.split("\n\n");
+        assert.equal(sections.length, 5);
+        assert.match(sections[0]!, /ALPHA_NEEDLE/);
+        assert.match(sections[1]!, /beta\.ts/);
+        assert.match(sections[2]!, /beta\.ts/);
+        assert.match(sections[3]!, /repo-a commit/);
+        assert.match(sections[4]!, /repo-b commit/);
+      }
+    } finally {
+      await fs.rm(baseCwd, { recursive: true, force: true });
+      await fs.rm(extRepoA, { recursive: true, force: true });
+      await fs.rm(extRepoB, { recursive: true, force: true });
+    }
+  });
 });

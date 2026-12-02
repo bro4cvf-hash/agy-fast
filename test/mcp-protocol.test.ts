@@ -388,6 +388,11 @@ describe("MCP Stdio Server end-to-end", () => {
       const applyTool = tools.find((t) => t.name === "apply_edits")!;
       assert.match(applyTool.description, /One edits entry per file/);
       assert.match(applyTool.description, /Omit line bounds for a unique target/);
+      assert.match(applyTool.description, /external dirs/i);
+      const batchTool = tools.find((t) => t.name === "batch_search")!;
+      assert.match(batchTool.description, /never parallel batch_search/i);
+      assert.match(batchTool.description, /per-query abs path/i);
+      assert.match(batchTool.description, /multi-repo\/dir/i);
       assert.deepEqual(
         (applyTool.inputSchema as { properties?: Record<string, unknown> }).properties?.diff,
         { type: "boolean" },
@@ -1498,6 +1503,8 @@ describe("MCP Stdio Server end-to-end", () => {
     assert.deepEqual(stdQueryItemProps.noIgnore, { type: "boolean" });
     assert.deepEqual(queryItemProps.noIgnore, { type: "boolean" });
     assert.match(batchSearchStd.description, /never parallel batch_search/i);
+    assert.match(batchSearchStd.description, /per-query abs path/i);
+    assert.match(batchSearchStd.description, /multi-repo\/dir/i);
 
     const runChecksStd = standardTools.find((t) => t.name === "run_checks")!;
     const runChecksProps = runChecksStd.inputSchema.properties as Record<string, unknown>;

@@ -114,6 +114,38 @@ function extractApplyEditsErrorDetail(text: string): string {
   return sanitizeDetail(text, 140);
 }
 
+function hasNonEmptyVerifyArg(verify: unknown): boolean {
+  if (typeof verify === "string") {
+    return verify.trim().length > 0;
+  }
+  if (typeof verify === "object" && verify !== null) {
+    const cmd = (verify as { command?: unknown }).command;
+    return typeof cmd === "string" && cmd.trim().length > 0;
+  }
+  return false;
+}
+
+function getEffectiveSlowDurationMs(
+  call: ToolCallObservation,
+  text: string,
+): number | undefined {
+  if (call.tool !== "apply_edits" || Boolean(call.rawArgs.dryRun)) {
+    return call.durationMs;
+  }
+  const verifyMatch = /Verify \[[^\]]* in (\d+)ms\]/.exec(text);
+  if (verifyMatch) {
+    const verifyMs = Number(verifyMatch[1]);
+    return Math.max(
+      0,
+      call.durationMs - (Number.isFinite(verifyMs) ? verifyMs : 0),
+    );
+  }
+  if (hasNonEmptyVerifyArg(call.rawArgs.verify)) {
+    return undefined;
+  }
+  return call.durationMs;
+}
+
 function classifyToolObservation(
   call: ToolCallObservation,
   sessionId: string,
@@ -381,19 +413,25 @@ function classifyToolObservation(
       tool: call.tool,
       detail: `run_checks timeout after ${Math.round(call.durationMs)}ms`,
     });
-  } else if (call.tool !== "run_checks" && call.durationMs >= SLOW_TOOL_THRESHOLD_MS) {
-    events.push({
-      signature: `mcp:${call.tool}:slow`,
-      category: "slow",
-      severity: "medium",
-      title: `${call.tool} slow execution (>=${SLOW_TOOL_THRESHOLD_MS}ms)`,
-      summary: `'${call.tool}' took ${Math.round(call.durationMs)}ms to respond.`,
-      suggestedAction: `Profile hot paths or add tighter bounds/caching in ${call.tool}.`,
-      workspace: ws,
-      sessionId,
-      tool: call.tool,
-      detail: `duration ${Math.round(call.durationMs)}ms`,
-    });
+  } else if (call.tool !== "run_checks") {
+    const effectiveDurationMs = getEffectiveSlowDurationMs(call, text);
+    if (
+      effectiveDurationMs !== undefined &&
+      effectiveDurationMs >= SLOW_TOOL_THRESHOLD_MS
+    ) {
+      events.push({
+        signature: `mcp:${call.tool}:slow`,
+        category: "slow",
+        severity: "medium",
+        title: `${call.tool} slow execution (>=${SLOW_TOOL_THRESHOLD_MS}ms)`,
+        summary: `'${call.tool}' took ${Math.round(effectiveDurationMs)}ms to respond.`,
+        suggestedAction: `Profile hot paths or add tighter bounds/caching in ${call.tool}.`,
+        workspace: ws,
+        sessionId,
+        tool: call.tool,
+        detail: `duration ${Math.round(effectiveDurationMs)}ms`,
+      });
+    }
   }
 
   if (call.tool === "quick_outline" || call.tool === "read_slices") {
