@@ -2021,4 +2021,58 @@ describe("batch_search", () => {
       await fs.rm(extRepoB, { recursive: true, force: true });
     }
   });
+
+  it("auto-resolves a regular file cwd to its parent directory and keeps missing cwd as an error", async () => {
+    const fileCwdDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-file-cwd-"));
+    try {
+      const webDir = path.join(fileCwdDir, "services", "advertising", "src", "web");
+      await fs.mkdir(webDir, { recursive: true });
+      const serverFile = path.join(webDir, "server.ts");
+      const siblingFile = path.join(webDir, "routes.ts");
+      await fs.writeFile(serverFile, "export function startServer() { return 8080; }\n", "utf8");
+      await fs.writeFile(siblingFile, "export const ROUTE_PATH = '/ads';\n", "utf8");
+
+      execFileSync("git", ["init", "-q"], { cwd: fileCwdDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: fileCwdDir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: fileCwdDir });
+      execFileSync("git", ["add", "."], { cwd: fileCwdDir });
+      execFileSync("git", ["commit", "-q", "-m", "init server"], { cwd: fileCwdDir });
+
+      for (const forceNodeFallback of [false, true]) {
+        const res = await runBatchSearch(
+          {
+            cwd: serverFile,
+            queries: [
+              { type: "text", pattern: "startServer" },
+              { type: "text", pattern: "ROUTE_PATH", path: "routes.ts" },
+              { type: "glob", pattern: "*.ts" },
+              { type: "fuzzy", pattern: "server" },
+              { type: "git", pattern: "log -n 1 --oneline" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(res.isError, false, res.text);
+        const sections = res.text.split("\n\n");
+        assert.equal(sections.length, 5);
+        assert.match(sections[0]!, /server\.ts/);
+        assert.match(sections[0]!, /1: export function startServer/);
+        assert.match(sections[1]!, /routes\.ts/);
+        assert.match(sections[1]!, /1: export const ROUTE_PATH/);
+        assert.match(sections[2]!, /server\.ts/);
+        assert.match(sections[2]!, /routes\.ts/);
+        assert.match(sections[3]!, /server\.ts/);
+        assert.match(sections[4]!, /init server/);
+      }
+
+      const missingRes = await runBatchSearch({
+        cwd: path.join(webDir, "missing-file.ts"),
+        queries: [{ type: "text", pattern: "startServer" }],
+      });
+      assert.equal(missingRes.isError, true);
+      assert.match(missingRes.text, /Error: cwd does not exist:/);
+    } finally {
+      await fs.rm(fileCwdDir, { recursive: true, force: true });
+    }
+  });
 });

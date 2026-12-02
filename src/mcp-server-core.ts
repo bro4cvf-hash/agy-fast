@@ -299,17 +299,7 @@ function isSameDir(a: string, b: string): boolean {
   return caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-// A host that reports no MCP roots may start the server somewhere that is never a workspace:
-// the filesystem root or the user's home directory itself. Resolving an omitted or relative
-// `cwd` there writes files and runs commands outside any project, so ask for `cwd` instead.
-function detectNonWorkspaceCwd(
-  env: NodeJS.ProcessEnv,
-  currentCwd: string,
-): { dir: string; place: string } | null {
-  const canonCwd = canonicalizeDirSync(currentCwd);
-  if (path.parse(canonCwd).root === canonCwd) {
-    return { dir: canonCwd, place: "the filesystem root" };
-  }
+function getHomeCandidates(env: NodeJS.ProcessEnv): string[] {
   const driveHome =
     process.platform === "win32" &&
     typeof env.HOMEDRIVE === "string" &&
@@ -329,7 +319,46 @@ function detectNonWorkspaceCwd(
       // No home directory to compare against
     }
   }
-  for (const home of homes) {
+  return homes;
+}
+
+function expandHomeForCwdCheck(
+  rawPath: string,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const home = getHomeCandidates(env)[0];
+  if (!home) return null;
+  if (rawPath === "~") return home;
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return path.join(home, rawPath.slice(2));
+  }
+  return null;
+}
+
+function normalizeFileCwdToDirSync(candidate: string): string {
+  const resolved = path.resolve(candidate);
+  try {
+    if (fs.statSync(resolved).isFile()) {
+      return path.dirname(resolved);
+    }
+  } catch {
+    // Nonexistent or inaccessible paths are validated by each tool directly
+  }
+  return candidate;
+}
+
+// A host that reports no MCP roots may start the server somewhere that is never a workspace:
+// the filesystem root or the user's home directory itself. Resolving an omitted or relative
+// `cwd` there writes files and runs commands outside any project, so ask for `cwd` instead.
+function detectNonWorkspaceCwd(
+  env: NodeJS.ProcessEnv,
+  currentCwd: string,
+): { dir: string; place: string } | null {
+  const canonCwd = canonicalizeDirSync(currentCwd);
+  if (path.parse(canonCwd).root === canonCwd) {
+    return { dir: canonCwd, place: "the filesystem root" };
+  }
+  for (const home of getHomeCandidates(env)) {
     if (home && isSameDir(canonCwd, canonicalizeDirSync(home))) {
       return { dir: canonCwd, place: "the home directory" };
     }
@@ -389,6 +418,46 @@ function nearestExistingDirSync(targetPath: string): string | null {
     }
   }
   return null;
+}
+
+function findCommonExistingDirSync(dirs: readonly string[]): string | null {
+  if (dirs.length === 0) return null;
+  const caseInsensitive =
+    process.platform === "win32" || process.platform === "darwin";
+  const norm = (segment: string): string =>
+    caseInsensitive ? segment.toLowerCase() : segment;
+
+  const first = path.resolve(dirs[0]!);
+  const firstRoot = path.parse(first).root;
+  const splitSegments = (dir: string, root: string): string[] => {
+    const rest = dir.slice(root.length);
+    return rest ? rest.split(/[\\/]+/).filter(Boolean) : [];
+  };
+
+  let commonSegments = splitSegments(first, firstRoot);
+  for (let i = 1; i < dirs.length; i++) {
+    const cur = path.resolve(dirs[i]!);
+    const curRoot = path.parse(cur).root;
+    if (norm(curRoot) !== norm(firstRoot)) {
+      return nearestExistingDirSync(first);
+    }
+    const segs = splitSegments(cur, curRoot);
+    let matchLen = 0;
+    const limit = Math.min(commonSegments.length, segs.length);
+    while (
+      matchLen < limit &&
+      norm(commonSegments[matchLen]!) === norm(segs[matchLen]!)
+    ) {
+      matchLen++;
+    }
+    commonSegments = commonSegments.slice(0, matchLen);
+  }
+
+  const candidate =
+    commonSegments.length === 0
+      ? firstRoot
+      : path.join(firstRoot, ...commonSegments);
+  return nearestExistingDirSync(candidate) ?? nearestExistingDirSync(first);
 }
 
 /**
@@ -488,11 +557,10 @@ function inferCwdFromExplicitAbsoluteTargets(
   }
 
   if (absTargets.length === 0) return null;
-  for (const target of absTargets) {
-    const dir = nearestExistingDirSync(target);
-    if (dir) return dir;
-  }
-  return null;
+  const existingDirs = absTargets
+    .map(nearestExistingDirSync)
+    .filter((dir): dir is string => dir !== null);
+  return findCommonExistingDirSync(existingDirs);
 }
 
 function buildApplyEditsToolDefinition(
@@ -658,7 +726,10 @@ export function createAgyFastServer(
       if (defaultCwd) {
         return {
           ok: true,
-          value: { ...args, cwd: path.resolve(defaultCwd, rawCwd) } as unknown as T,
+          value: {
+            ...args,
+            cwd: normalizeFileCwdToDirSync(path.resolve(defaultCwd, rawCwd)),
+          } as unknown as T,
         };
       }
       const pluginFallbackDir = detectPluginInstallCwd(
@@ -679,8 +750,33 @@ export function createAgyFastServer(
           error: `Error: 'cwd' must be an absolute workspace path because this host did not report a workspace root via MCP roots/list and the MCP server started in ${nonWorkspace.place} (${nonWorkspace.dir}), which is not a workspace. Received relative cwd: ${JSON.stringify(rawCwd)}.`,
         };
       }
+      const resolvedRelative = path.resolve(getProcessCwd(), rawCwd);
+      const normalized = normalizeFileCwdToDirSync(resolvedRelative);
+      return {
+        ok: true,
+        value: {
+          ...args,
+          cwd: normalized === resolvedRelative ? rawCwd : normalized,
+        } as unknown as T,
+      };
     }
-    return { ok: true, value: { ...args, cwd: rawCwd } as unknown as T };
+    if (isHomePath) {
+      const expandedHome = expandHomeForCwdCheck(rawCwd, env);
+      if (expandedHome) {
+        const normalized = normalizeFileCwdToDirSync(expandedHome);
+        if (normalized !== expandedHome) {
+          return {
+            ok: true,
+            value: { ...args, cwd: normalized } as unknown as T,
+          };
+        }
+      }
+      return { ok: true, value: { ...args, cwd: rawCwd } as unknown as T };
+    }
+    return {
+      ok: true,
+      value: { ...args, cwd: normalizeFileCwdToDirSync(rawCwd) } as unknown as T,
+    };
   };
 
   const server = new McpStdioServer({

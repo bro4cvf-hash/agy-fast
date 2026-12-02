@@ -1779,6 +1779,209 @@ describe("MCP Stdio Server end-to-end", () => {
     }
   });
 
+  it("infers common existing directory root across multi-dir absolute targets without roots/list and resolves regular-file cwd to dirname", async () => {
+    const fakePluginRoot = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-plugin-cwd-fix-"));
+    const workspaceRoot = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-discord-bot-"));
+    try {
+      await fs.writeFile(path.join(fakePluginRoot, "plugin.json"), JSON.stringify({ name: "agy-fast" }), "utf8");
+      const advWebDir = path.join(workspaceRoot, "services", "advertising", "src", "web");
+      const billingSrcDir = path.join(workspaceRoot, "services", "billing", "src");
+      await fs.mkdir(advWebDir, { recursive: true });
+      await fs.mkdir(billingSrcDir, { recursive: true });
+
+      const serverFile = path.join(advWebDir, "server.ts");
+      const routesFile = path.join(advWebDir, "routes.ts");
+      const billingFile = path.join(billingSrcDir, "index.ts");
+      await fs.writeFile(serverFile, "export function startAdServer() {\n  return 3000;\n}\n", "utf8");
+      await fs.writeFile(routesFile, "export function getAdRoute() {\n  return '/ad';\n}\n", "utf8");
+      await fs.writeFile(billingFile, "export function startBilling() {\n  return 4000;\n}\n", "utf8");
+
+      const runInPlugin = (msgs: unknown[]): Promise<{ code: number | null; stdout: string; stderr: string }> =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [MCP_SERVER_SCRIPT], {
+            cwd: fakePluginRoot,
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            env: buildCleanServerEnv({ PLUGIN_ROOT: fakePluginRoot, AGY_PLUGIN_ROOT: fakePluginRoot }),
+          });
+          let stdout = "";
+          let stderr = "";
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            reject(new Error("MCP server test timed out"));
+          }, 10_000);
+          timer.unref();
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          child.on("close", (code) => {
+            clearTimeout(timer);
+            resolve({ code, stdout, stderr });
+          });
+          for (const m of msgs) child.stdin.write(`${JSON.stringify(m)}\n`);
+          child.stdin.end();
+        });
+
+      const res = await runInPlugin([
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "no-roots-host", version: "1.0.0" } },
+        },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        // Multi-directory explicit absolute paths without cwd infer common root `services`
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "batch_search",
+            arguments: {
+              queries: [
+                { type: "text", pattern: "startAdServer", path: serverFile },
+                { type: "text", pattern: "startBilling", path: billingFile },
+              ],
+            },
+          },
+        },
+        {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "read_slices",
+            arguments: {
+              outlines: [serverFile, billingFile],
+            },
+          },
+        },
+        {
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: {
+            name: "apply_edits",
+            arguments: {
+              edits: [
+                { path: serverFile, hunks: [{ target: "return 3000;", replacement: "return 3001;" }] },
+                { path: billingFile, hunks: [{ target: "return 4000;", replacement: "return 4001;" }] },
+              ],
+            },
+          },
+        },
+        {
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: {
+            name: "run_checks",
+            arguments: {
+              commands: [
+                { name: "adv", command: `${JSON.stringify(process.execPath)} -e "console.log('ADV_OK')"`, cwd: advWebDir },
+                { name: "bill", command: `${JSON.stringify(process.execPath)} -e "console.log('BILL_OK')"`, cwd: billingSrcDir },
+              ],
+            },
+          },
+        },
+        // Provided cwd pointing to an existing regular file resolves to path.dirname(cwd)
+        {
+          jsonrpc: "2.0",
+          id: 6,
+          method: "tools/call",
+          params: {
+            name: "batch_search",
+            arguments: {
+              cwd: serverFile,
+              queries: [{ type: "text", pattern: "getAdRoute" }],
+            },
+          },
+        },
+        {
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: {
+            name: "read_slices",
+            arguments: {
+              cwd: serverFile,
+              outlines: ["routes.ts"],
+            },
+          },
+        },
+        {
+          jsonrpc: "2.0",
+          id: 8,
+          method: "tools/call",
+          params: {
+            name: "run_checks",
+            arguments: {
+              cwd: serverFile,
+              outputMode: "full",
+              commands: [{ name: "pwd", command: `${JSON.stringify(process.execPath)} -e "console.log(process.cwd())"` }],
+            },
+          },
+        },
+        // Nonexistent cwd still reports an error cleanly
+        {
+          jsonrpc: "2.0",
+          id: 9,
+          method: "tools/call",
+          params: {
+            name: "batch_search",
+            arguments: {
+              cwd: path.join(advWebDir, "nonexistent.ts"),
+              queries: [{ type: "text", pattern: "startAdServer" }],
+            },
+          },
+        },
+      ]);
+
+      assert.equal(res.code, 0, res.stderr);
+      const lines = res.stdout.trim().split("\n").map((l) => JSON.parse(l) as { id?: number; result?: { isError?: boolean; content?: Array<{ text?: string }> } });
+      for (const id of [2, 3, 4, 5, 6, 7, 8]) {
+        const r = lines.find((l) => l.id === id);
+        assert.equal(r?.result?.isError, false, `Expected call id=${id} to succeed: ${r?.result?.content?.[0]?.text}`);
+      }
+
+      const searchText = lines.find((l) => l.id === 2)?.result?.content?.[0]?.text ?? "";
+      assert.match(searchText, /advertising\/src\/web\/server\.ts/);
+      assert.match(searchText, /billing\/src\/index\.ts/);
+      assert.doesNotMatch(searchText, /\.\.\/billing/);
+
+      const outlineText = lines.find((l) => l.id === 3)?.result?.content?.[0]?.text ?? "";
+      assert.match(outlineText, /Outline: advertising\/src\/web\/server\.ts/);
+      assert.match(outlineText, /Outline: billing\/src\/index\.ts/);
+
+      assert.match(await fs.readFile(serverFile, "utf8"), /return 3001;/);
+      assert.match(await fs.readFile(billingFile, "utf8"), /return 4001;/);
+
+      const fileCwdSearchText = lines.find((l) => l.id === 6)?.result?.content?.[0]?.text ?? "";
+      assert.match(fileCwdSearchText, /routes\.ts/);
+      assert.match(fileCwdSearchText, /getAdRoute/);
+
+      const fileCwdOutlineText = lines.find((l) => l.id === 7)?.result?.content?.[0]?.text ?? "";
+      assert.match(fileCwdOutlineText, /Outline: routes\.ts/);
+      assert.match(fileCwdOutlineText, /getAdRoute/);
+
+      const fileCwdCheckText = lines.find((l) => l.id === 8)?.result?.content?.[0]?.text ?? "";
+      assert.ok(
+        fileCwdCheckText.toLowerCase().includes(advWebDir.toLowerCase()),
+        `Expected run_checks cwd to resolve to ${advWebDir}, got: ${fileCwdCheckText}`,
+      );
+
+      const missingRes = lines.find((l) => l.id === 9);
+      assert.equal(missingRes?.result?.isError, true);
+      assert.match(missingRes?.result?.content?.[0]?.text ?? "", /Error: cwd does not exist:/);
+    } finally {
+      await fs.rm(fakePluginRoot, { recursive: true, force: true });
+      await fs.rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
   it("buildCleanServerEnv defaults AGY_FAST_FEEDBACK to off and allows extraEnv override", () => {
     const defaultEnv = buildCleanServerEnv();
     assert.equal(defaultEnv.AGY_FAST_FEEDBACK, "off");

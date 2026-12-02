@@ -2600,10 +2600,12 @@ export async function runBatchSearch(
   }
   const queries = rawQueries as unknown as SearchQuery[];
 
-  const baseCwd = resolvePath(input.cwd || process.cwd());
+  let baseCwd = resolvePath(input.cwd || process.cwd());
   try {
     const st = await fs.stat(baseCwd);
-    if (!st.isDirectory()) {
+    if (st.isFile()) {
+      baseCwd = path.dirname(baseCwd);
+    } else if (!st.isDirectory()) {
       return { text: `Error: cwd is not a directory: ${baseCwd}`, isError: true };
     }
   } catch {
