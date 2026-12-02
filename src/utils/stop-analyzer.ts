@@ -24,6 +24,7 @@ const EAGER_AGY_FAST_RE =
   /^mcp_agy-fast(?:_[a-z0-9-]+)*_(batch_search|apply_edits|read_slices|quick_outline|run_checks)$/i;
 const ARTIFACT_BRAIN_RE = /(?:^|\/)\.gemini\/antigravity\/brain\/[^/]+\/+(.+)$/i;
 const SCRATCH_SEGMENT_RE = /(?:^|\/)scratch(?:\/|$)/i;
+const RUN_CHECKS_BUDGET_SEC = 150;
 
 function unwrapTranscriptArgString(raw: unknown): string {
   if (typeof raw !== "string") return "";
@@ -39,6 +40,16 @@ function unwrapTranscriptArgString(raw: unknown): string {
   return trimmed;
 }
 
+function parseTranscriptNumber(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  const unwrapped = unwrapTranscriptArgString(raw);
+  if (!unwrapped) return null;
+  const num = Number(unwrapped);
+  return Number.isFinite(num) ? num : null;
+}
+
 function isDaemonRunCommand(tc: TranscriptToolCall): boolean {
   return (
     tc.args?.IsDaemon === true ||
@@ -48,12 +59,50 @@ function isDaemonRunCommand(tc: TranscriptToolCall): boolean {
   );
 }
 
+function isNonBatchableRunCommand(tc: TranscriptToolCall): boolean {
+  if (isDaemonRunCommand(tc)) return true;
+
+  // WaitMsBeforeAsync <= 500 signals an async background launch rather than a blocking check
+  const waitMs = parseTranscriptNumber(
+    tc.args?.WaitMsBeforeAsync ?? tc.args?.waitMsBeforeAsync,
+  );
+  if (waitMs !== null && waitMs > 0 && waitMs <= 500) {
+    return true;
+  }
+
+  // Commands explicitly budgeted past run_checks's 150s MCP call limit belong on run_command
+  const notifyTimeoutSec = parseTranscriptNumber(
+    tc.args?.NotificationTimeoutSeconds ?? tc.args?.notificationTimeoutSeconds,
+  );
+  if (notifyTimeoutSec !== null && notifyTimeoutSec > RUN_CHECKS_BUDGET_SEC) {
+    return true;
+  }
+
+  return false;
+}
+
+function hasTruthyArtifactMetadata(meta: unknown): boolean {
+  if (!meta) return false;
+  if (typeof meta === "object") return true;
+  if (typeof meta === "string") {
+    const normalized = meta.trim().toLowerCase();
+    return Boolean(
+      normalized &&
+        normalized !== "null" &&
+        normalized !== "false" &&
+        normalized !== "undefined",
+    );
+  }
+  return false;
+}
+
 function isArtifactToolCall(tc: TranscriptToolCall): boolean {
   const args = tc.args;
   if (!args || typeof args !== "object") return false;
 
-  const meta = args.ArtifactMetadata ?? args.artifactMetadata;
-  if (meta) return true;
+  if (hasTruthyArtifactMetadata(args.ArtifactMetadata ?? args.artifactMetadata)) {
+    return true;
+  }
 
   const rawPath =
     args.Path ??
@@ -70,6 +119,83 @@ function isArtifactToolCall(tc: TranscriptToolCall): boolean {
 
   const relativeUnderBrainId = match[1] ?? "";
   return !SCRATCH_SEGMENT_RE.test(relativeUnderBrainId);
+}
+
+function normalizePathForContainment(rawPath: string): string {
+  let normalized = rawPath.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normalized) return "";
+  if (/^[a-z]:/i.test(normalized) || normalized.startsWith("//")) {
+    normalized = normalized.toLowerCase();
+  }
+  return normalized;
+}
+
+function isSameOrSubpath(candidate: string, parent: string): boolean {
+  if (!candidate || !parent) return false;
+  if (candidate === parent) return true;
+  return candidate.startsWith(`${parent}/`);
+}
+
+function extractApplyEditsCwd(tc: TranscriptToolCall): string {
+  const args = tc.args;
+  if (!args || typeof args !== "object") return "";
+  const direct = unwrapTranscriptArgString(args.cwd ?? args.Cwd);
+  if (direct) return normalizePathForContainment(direct);
+
+  const name = typeof tc.name === "string" ? tc.name.trim() : "";
+  if (name === "call_mcp_tool") {
+    const rawNested = args.Arguments ?? args.arguments;
+    if (rawNested && typeof rawNested === "object" && !Array.isArray(rawNested)) {
+      const nestedCwd = unwrapTranscriptArgString(
+        (rawNested as Record<string, unknown>).cwd ??
+          (rawNested as Record<string, unknown>).Cwd,
+      );
+      return normalizePathForContainment(nestedCwd);
+    }
+    const nestedStr = unwrapTranscriptArgString(rawNested);
+    if (nestedStr.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(nestedStr) as Record<string, unknown>;
+        const nestedCwd = unwrapTranscriptArgString(parsed?.cwd ?? parsed?.Cwd);
+        return normalizePathForContainment(nestedCwd);
+      } catch {
+        // Ignore unparseable nested Arguments
+      }
+    }
+  }
+  return "";
+}
+
+function countPackableParallelApplyEdits(
+  calls: TranscriptToolCall[],
+  workspaceDir?: string,
+): number {
+  if (calls.length < 2) return 0;
+  const ws = workspaceDir ? normalizePathForContainment(workspaceDir) : "";
+  const cwds = calls.map((tc) => extractApplyEditsCwd(tc) || ws);
+
+  // apply_edits enforces cwd containment, so only calls sharing/nesting a cwd (or workspace) can pack into 1 call
+  let packable = 0;
+  for (let i = 0; i < cwds.length; i++) {
+    const cwdA = cwds[i]!;
+    let hasPackablePeer = false;
+    for (let j = 0; j < cwds.length; j++) {
+      if (i === j) continue;
+      const cwdB = cwds[j]!;
+      if (
+        !cwdA ||
+        !cwdB ||
+        isSameOrSubpath(cwdA, cwdB) ||
+        isSameOrSubpath(cwdB, cwdA) ||
+        (ws && isSameOrSubpath(cwdA, ws) && isSameOrSubpath(cwdB, ws))
+      ) {
+        hasPackablePeer = true;
+        break;
+      }
+    }
+    if (hasPackablePeer) packable++;
+  }
+  return packable;
 }
 
 function resolveAgyFastCanonicalTool(tc: TranscriptToolCall): string | null {
@@ -168,7 +294,7 @@ export function analyzeTranscriptLines(
   const reflectionIdeas: ExtractedReflectionIdea[] = [];
 
   // Group newly scanned PLANNER_RESPONSE steps by turn (delimited by USER_INPUT)
-  const turns: Array<Array<TranscriptToolCall[]>> = [[]];
+  const turns: Array<Array<{ calls: TranscriptToolCall[]; isFailed: boolean }>> = [[]];
 
   for (const line of lines) {
     if (!line.trim()) continue;
@@ -185,7 +311,8 @@ export function analyzeTranscriptLines(
     if (idx <= options.lastStepIndex) continue;
     if (idx > maxStepIndex) maxStepIndex = idx;
 
-    if (parsed.status === "ERROR") {
+    const status = typeof parsed.status === "string" ? parsed.status.trim().toUpperCase() : "";
+    if (status === "ERROR") {
       hadStepError = true;
     }
 
@@ -207,7 +334,10 @@ export function analyzeTranscriptLines(
           (c): c is TranscriptToolCall => Boolean(c) && typeof c === "object",
         );
         if (calls.length > 0) {
-          turns[turns.length - 1]!.push(calls);
+          turns[turns.length - 1]!.push({
+            calls,
+            isFailed: status === "ERROR" || status === "CANCELED",
+          });
         }
       }
     }
@@ -224,23 +354,30 @@ export function analyzeTranscriptLines(
 
   for (const turnSteps of turns) {
     if (turnSteps.length === 0) continue;
-    let serialEdits = 0;
+    let editStreak = 0;
+    let maxEditStreak = 0;
     let applyEditsUsed = 0;
     let runChecksUsed = 0;
     let maxParallelCommandsInStep = 0;
 
-    for (const stepCalls of turnSteps) {
+    for (const step of turnSteps) {
       const parallelToolCounts = new Map<string, number>();
+      const applyEditsCallsInStep: TranscriptToolCall[] = [];
       let stepCommands = 0;
+      let stepEdits = 0;
+      let stepExecutedCommand = false;
 
-      for (const tc of stepCalls) {
+      for (const tc of step.calls) {
         const rawName = typeof tc.name === "string" ? tc.name.trim() : "";
         if (rawName === "edit_file" || rawName === "write_file") {
-          if (!isArtifactToolCall(tc)) {
-            serialEdits++;
+          if (!step.isFailed && !isArtifactToolCall(tc)) {
+            stepEdits++;
           }
-        } else if (rawName === "run_command" && !isDaemonRunCommand(tc)) {
-          stepCommands++;
+        } else if (rawName === "run_command") {
+          stepExecutedCommand = true;
+          if (!isNonBatchableRunCommand(tc)) {
+            stepCommands++;
+          }
         }
 
         const agyTool = resolveAgyFastCanonicalTool(tc);
@@ -248,9 +385,11 @@ export function analyzeTranscriptLines(
           agyFastCallCount++;
           if (agyTool === "apply_edits") {
             applyEditsUsed++;
+            applyEditsCallsInStep.push(tc);
           }
           if (agyTool === "run_checks") {
             runChecksUsed++;
+            stepExecutedCommand = true;
           }
           parallelToolCounts.set(
             agyTool,
@@ -259,29 +398,44 @@ export function analyzeTranscriptLines(
         }
       }
 
+      if (stepEdits > 0) {
+        editStreak += stepEdits;
+        if (editStreak > maxEditStreak) {
+          maxEditStreak = editStreak;
+        }
+      }
+      // Reactive edit -> run_command/run_checks -> edit cycles cannot be batched upfront
+      if (stepExecutedCommand) {
+        editStreak = 0;
+      }
+
       if (stepCommands > maxParallelCommandsInStep) {
         maxParallelCommandsInStep = stepCommands;
       }
 
       for (const [agyTool, count] of parallelToolCounts.entries()) {
-        if (count >= 2) {
+        const effectiveCount =
+          agyTool === "apply_edits"
+            ? countPackableParallelApplyEdits(applyEditsCallsInStep, options.workspaceDir)
+            : count;
+        if (effectiveCount >= 2) {
           pushOnce({
             signature: `bypass:parallel-duplicate:${agyTool}`,
             category: "bypass",
             severity: "medium",
             title: `Parallel duplicate ${agyTool} calls in one turn`,
-            summary: `Agent issued ${count} parallel calls to '${agyTool}' in a single step instead of packing them into 1 call.`,
+            summary: `Agent issued ${effectiveCount} parallel calls to '${agyTool}' in a single step instead of packing them into 1 call.`,
             suggestedAction: `Reinforce single-call batching for '${agyTool}' in rules/AGENTS.md or tool description.`,
             workspace: options.workspaceDir,
             sessionId: options.sessionId,
             tool: agyTool,
-            detail: `${count} parallel ${agyTool} calls in one step`,
+            detail: `${effectiveCount} parallel ${agyTool} calls in one step`,
           });
         }
       }
     }
 
-    if (serialEdits >= 3 && applyEditsUsed === 0) {
+    if (maxEditStreak >= 3 && applyEditsUsed === 0) {
       pushOnce({
         signature: "bypass:serial-edits",
         category: "bypass",
@@ -294,7 +448,7 @@ export function analyzeTranscriptLines(
         workspace: options.workspaceDir,
         sessionId: options.sessionId,
         tool: "apply_edits",
-        detail: `${serialEdits} serial edit_file/write_file calls in 1 turn`,
+        detail: `${maxEditStreak} serial edit_file/write_file calls in 1 turn`,
       });
     }
 
