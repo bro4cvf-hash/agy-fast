@@ -827,6 +827,55 @@ export async function resolveFeedbackItem(
   });
 }
 
+export async function cleanFeedbackItems(
+  repoDir: string,
+  options?: { keepResolved?: number; includeWatching?: boolean },
+): Promise<{
+  removedResolved: number;
+  removedWatching: number;
+  remainingResolved: number;
+}> {
+  const keepCount =
+    options?.keepResolved !== undefined && Number.isFinite(options.keepResolved)
+      ? Math.max(0, Math.trunc(options.keepResolved))
+      : 0;
+  const includeWatching = Boolean(options?.includeWatching);
+
+  return withStoreLock(repoDir, async () => {
+    const store = await readFeedbackStore(repoDir);
+    const resolvedEntries = Object.entries(store.items)
+      .filter(([, item]) => item.status === "resolved")
+      .sort((a, b) =>
+        (b[1].resolvedAt || b[1].lastSeen).localeCompare(
+          a[1].resolvedAt || a[1].lastSeen,
+        ),
+      );
+
+    let removedResolved = 0;
+    for (const [sig] of resolvedEntries.slice(keepCount)) {
+      delete store.items[sig];
+      removedResolved++;
+    }
+
+    let removedWatching = 0;
+    if (includeWatching) {
+      for (const [sig, item] of Object.entries(store.items)) {
+        if (item.status === "open" && !isSurfacedItem(item)) {
+          delete store.items[sig];
+          removedWatching++;
+        }
+      }
+    }
+
+    const remainingResolved = Math.min(resolvedEntries.length, keepCount);
+    if (removedResolved > 0 || removedWatching > 0) {
+      await persistStoreAndRender(repoDir, store);
+    }
+
+    return { removedResolved, removedWatching, remainingResolved };
+  });
+}
+
 export async function renderFeedbackFile(
   repoDir: string,
 ): Promise<{ markdownPath: string; surfacedCount: number }> {

@@ -12193,6 +12193,37 @@ async function resolveFeedbackItem(repoDir, idOrSig, commitSha) {
     };
   });
 }
+async function cleanFeedbackItems(repoDir, options) {
+  const keepCount = options?.keepResolved !== void 0 && Number.isFinite(options.keepResolved) ? Math.max(0, Math.trunc(options.keepResolved)) : 0;
+  const includeWatching = Boolean(options?.includeWatching);
+  return withStoreLock(repoDir, async () => {
+    const store = await readFeedbackStore(repoDir);
+    const resolvedEntries = Object.entries(store.items).filter(([, item]) => item.status === "resolved").sort(
+      (a, b) => (b[1].resolvedAt || b[1].lastSeen).localeCompare(
+        a[1].resolvedAt || a[1].lastSeen
+      )
+    );
+    let removedResolved = 0;
+    for (const [sig] of resolvedEntries.slice(keepCount)) {
+      delete store.items[sig];
+      removedResolved++;
+    }
+    let removedWatching = 0;
+    if (includeWatching) {
+      for (const [sig, item] of Object.entries(store.items)) {
+        if (item.status === "open" && !isSurfacedItem(item)) {
+          delete store.items[sig];
+          removedWatching++;
+        }
+      }
+    }
+    const remainingResolved = Math.min(resolvedEntries.length, keepCount);
+    if (removedResolved > 0 || removedWatching > 0) {
+      await persistStoreAndRender(repoDir, store);
+    }
+    return { removedResolved, removedWatching, remainingResolved };
+  });
+}
 async function renderFeedbackFile(repoDir) {
   return withStoreLock(repoDir, async () => {
     const store = await readFeedbackStore(repoDir);
@@ -12241,6 +12272,8 @@ function formatFeedbackCliUsage() {
     "      Permanently silence an item so it never resurfaces.",
     "  resolve <id-or-signature> [--commit <sha>] [--repo <dir>]",
     "      Mark an item resolved (auto-reopens as [REGRESSION] if it fires again later).",
+    "  clean [--keep <n>] [--watching] [--repo <dir>]",
+    "      Remove resolved items (or keep N most recent) to reduce store/markdown bloat; keeps dismissed & surfaced items.",
     "  render [--repo <dir>]",
     "      Regenerate feedback.md from .agy-fast/feedback-store.json."
   ].join("\n");
@@ -12255,7 +12288,7 @@ function formatItemOneLine(item) {
 function parseFeedbackArgs(args) {
   const positionals = [];
   const flags = {};
-  const booleanFlags = /* @__PURE__ */ new Set(["all", "json", "force", "help", "h"]);
+  const booleanFlags = /* @__PURE__ */ new Set(["all", "json", "force", "watching", "help", "h"]);
   for (let i = 0; i < args.length; i++) {
     const raw = args[i];
     if (raw === "-h" || raw === "--help") {
@@ -12446,6 +12479,31 @@ async function runFeedbackCli(argv, io) {
 `);
     return 0;
   }
+  if (sub === "clean") {
+    let keepResolved = 0;
+    if (typeof parsed.flags.keep === "string") {
+      const n = Number(parsed.flags.keep);
+      if (!Number.isInteger(n) || n < 0) {
+        io.stderr.write("Error: '--keep' must be a non-negative integer.\n");
+        return 1;
+      }
+      keepResolved = n;
+    }
+    const includeWatching = Boolean(parsed.flags.watching);
+    const res = await cleanFeedbackItems(repoDir, {
+      keepResolved,
+      includeWatching
+    });
+    const parts = [`Cleaned ${res.removedResolved} resolved item(s)`];
+    if (includeWatching) {
+      parts.push(`${res.removedWatching} watching item(s)`);
+    }
+    io.stdout.write(
+      `${parts.join(", ")} (${res.remainingResolved} resolved remaining).
+`
+    );
+    return 0;
+  }
   if (sub === "render") {
     const { markdownPath, surfacedCount } = await renderFeedbackFile(repoDir);
     io.stdout.write(
@@ -12455,7 +12513,7 @@ async function runFeedbackCli(argv, io) {
     return 0;
   }
   io.stderr.write(
-    `Error: unknown feedback subcommand '${sub}'. Expected one of: list, status, add, dismiss, resolve, render.
+    `Error: unknown feedback subcommand '${sub}'. Expected one of: list, status, add, dismiss, resolve, clean, render.
 `
   );
   return 1;

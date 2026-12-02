@@ -6,6 +6,7 @@ import path from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { runAgyFastCli } from "../src/cli-runner.js";
+import { runFeedbackCli } from "../src/utils/feedback-cli.js";
 import {
   addQualitativeIdea,
   dismissFeedbackItem,
@@ -1179,5 +1180,89 @@ describe("agy-fast evolution feedback system", () => {
     const item = store.items["mcp:apply_edits:target-not-found"];
     assert.ok(item, "Expected mcp:apply_edits:target-not-found after repeated hinted miss");
     assert.equal(item.count, 1);
+  });
+
+  it("cleans resolved items via feedback clean while preserving surfaced and dismissed items", async () => {
+    await recordFeedbackEvents(tmpRepo, [
+      {
+        signature: "test:resolved-old",
+        category: "slow",
+        severity: "medium",
+        title: "Old resolved issue",
+        summary: "Resolved long ago.",
+        detail: "old resolved detail",
+        sessionId: "s-1",
+      },
+      {
+        signature: "test:resolved-new",
+        category: "slow",
+        severity: "medium",
+        title: "Newer resolved issue",
+        summary: "Resolved recently.",
+        detail: "new resolved detail",
+        sessionId: "s-2",
+      },
+      {
+        signature: "test:surfaced-open",
+        category: "crash",
+        severity: "high",
+        title: "Open surfaced issue",
+        summary: "Still open.",
+        detail: "open surfaced detail",
+        sessionId: "s-3",
+      },
+      {
+        signature: "test:dismissed-keep",
+        category: "batch_one",
+        severity: "low",
+        title: "Dismissed issue",
+        summary: "Should stay silenced.",
+        detail: "dismissed detail",
+        sessionId: "s-4",
+      },
+    ]);
+    await resolveFeedbackItem(tmpRepo, "test:resolved-old", "abc1111");
+    await new Promise((r) => setTimeout(r, 15));
+    await resolveFeedbackItem(tmpRepo, "test:resolved-new", "def2222");
+    await dismissFeedbackItem(tmpRepo, "test:dismissed-keep", "intentional");
+
+    // 1. Clean keeping the 1 most recent resolved item
+    const out1 = makeCaptureStream();
+    const err1 = makeCaptureStream();
+    const code1 = await runFeedbackCli(["clean", "--keep", "1", "--repo", tmpRepo], {
+      stdout: out1.stream,
+      stderr: err1.stream,
+      cwd: tmpRepo,
+      env: { AGY_FAST_FEEDBACK: "on" },
+    });
+    assert.equal(code1, 0, err1.output());
+    assert.match(out1.output(), /Cleaned 1 resolved item\(s\) \(1 resolved remaining\)\./);
+
+    let store = await readFeedbackStore(tmpRepo);
+    assert.equal(store.items["test:resolved-old"], undefined);
+    assert.ok(store.items["test:resolved-new"]);
+    assert.ok(store.items["test:surfaced-open"]);
+    assert.ok(store.items["test:dismissed-keep"]);
+
+    // 2. Clean all remaining resolved items
+    const out2 = makeCaptureStream();
+    const err2 = makeCaptureStream();
+    const code2 = await runFeedbackCli(["clean", "--repo", tmpRepo], {
+      stdout: out2.stream,
+      stderr: err2.stream,
+      cwd: tmpRepo,
+      env: { AGY_FAST_FEEDBACK: "on" },
+    });
+    assert.equal(code2, 0, err2.output());
+    assert.match(out2.output(), /Cleaned 1 resolved item\(s\) \(0 resolved remaining\)\./);
+
+    store = await readFeedbackStore(tmpRepo);
+    assert.equal(store.items["test:resolved-new"], undefined);
+    assert.ok(store.items["test:surfaced-open"]);
+    assert.ok(store.items["test:dismissed-keep"]);
+
+    const md = await fs.readFile(getFeedbackMarkdownPath(tmpRepo), "utf8");
+    assert.doesNotMatch(md, /### Resolved/);
+    assert.match(md, /### Dismissed/);
   });
 });

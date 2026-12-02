@@ -2,6 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   addQualitativeIdea,
+  cleanFeedbackItems,
   dismissFeedbackItem,
   getFeedbackMarkdownPath,
   getFeedbackStorePath,
@@ -43,6 +44,8 @@ export function formatFeedbackCliUsage(): string {
     "      Permanently silence an item so it never resurfaces.",
     "  resolve <id-or-signature> [--commit <sha>] [--repo <dir>]",
     "      Mark an item resolved (auto-reopens as [REGRESSION] if it fires again later).",
+    "  clean [--keep <n>] [--watching] [--repo <dir>]",
+    "      Remove resolved items (or keep N most recent) to reduce store/markdown bloat; keeps dismissed & surfaced items.",
     "  render [--repo <dir>]",
     "      Regenerate feedback.md from .agy-fast/feedback-store.json.",
   ].join("\n");
@@ -62,7 +65,7 @@ function parseFeedbackArgs(args: string[]): {
 } {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
-  const booleanFlags = new Set(["all", "json", "force", "help", "h"]);
+  const booleanFlags = new Set(["all", "json", "force", "watching", "help", "h"]);
 
   for (let i = 0; i < args.length; i++) {
     const raw = args[i]!;
@@ -275,6 +278,31 @@ export async function runFeedbackCli(
     return 0;
   }
 
+  if (sub === "clean") {
+    let keepResolved = 0;
+    if (typeof parsed.flags.keep === "string") {
+      const n = Number(parsed.flags.keep);
+      if (!Number.isInteger(n) || n < 0) {
+        io.stderr.write("Error: '--keep' must be a non-negative integer.\n");
+        return 1;
+      }
+      keepResolved = n;
+    }
+    const includeWatching = Boolean(parsed.flags.watching);
+    const res = await cleanFeedbackItems(repoDir, {
+      keepResolved,
+      includeWatching,
+    });
+    const parts = [`Cleaned ${res.removedResolved} resolved item(s)`];
+    if (includeWatching) {
+      parts.push(`${res.removedWatching} watching item(s)`);
+    }
+    io.stdout.write(
+      `${parts.join(", ")} (${res.remainingResolved} resolved remaining).\n`,
+    );
+    return 0;
+  }
+
   if (sub === "render") {
     const { markdownPath, surfacedCount } = await renderFeedbackFile(repoDir);
     io.stdout.write(
@@ -284,7 +312,7 @@ export async function runFeedbackCli(
   }
 
   io.stderr.write(
-    `Error: unknown feedback subcommand '${sub}'. Expected one of: list, status, add, dismiss, resolve, render.\n`,
+    `Error: unknown feedback subcommand '${sub}'. Expected one of: list, status, add, dismiss, resolve, clean, render.\n`,
   );
   return 1;
 }
