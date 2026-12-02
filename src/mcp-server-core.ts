@@ -24,6 +24,7 @@ import {
   detectPluginInstallDir,
   isFullAbsolutePath,
 } from "./utils/session-workspace.js";
+import { createMcpTelemetryObserver } from "./utils/telemetry.js";
 
 const SERVER_VERSION = "0.3.3";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
@@ -717,12 +718,57 @@ export function createAgyFastServer(
     },
   });
 
+  const telemetry = createMcpTelemetryObserver({
+    env,
+    pluginRoot: scriptPluginRoot,
+  });
+
+  const wrapTool = <T extends { cwd?: string }>(
+    toolName: AgyFastToolName,
+    handler: (input: T) => Promise<{ text: string; isError: boolean }>,
+  ) => async (args: Record<string, unknown>) => {
+    const startedAt = Date.now();
+    const resolved = resolveToolArgs<T>(toolName, args);
+    if (!resolved.ok) {
+      const errResult = { text: resolved.error, isError: true };
+      telemetry.observe({
+        tool: toolName,
+        rawArgs: args,
+        workspaceDir: defaultCwd || getProcessCwd(),
+        result: errResult,
+        durationMs: Date.now() - startedAt,
+      });
+      return errResult;
+    }
+    const workspaceDir = resolved.value.cwd || defaultCwd || getProcessCwd();
+    try {
+      const result = await handler(resolved.value);
+      telemetry.observe({
+        tool: toolName,
+        rawArgs: args,
+        workspaceDir,
+        result,
+        durationMs: Date.now() - startedAt,
+      });
+      return result;
+    } catch (err) {
+      telemetry.observe({
+        tool: toolName,
+        rawArgs: args,
+        workspaceDir,
+        thrownError: err,
+        durationMs: Date.now() - startedAt,
+      });
+      throw err;
+    }
+  };
+
   if (shouldRegister("batch_search")) {
     server.registerTool(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel search: literal text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. Absolute cwd if no roots/list (Desktop 2.0 Hub). path rel/abs file/dir; glob filters text/regex; fileType lang/ext (text/regex/fuzzy). multiline spans lines (dot too); count/file=lines or multiline occurrences. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B UTF-8 max); glob sortBy=path (mtime newest).",
+        "Pack ALL same-turn queries into 1 call (never parallel batch_search): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git. Abs cwd if no roots/list. path rel/abs; glob/fileType filter; maxDepth (1=top); noIgnore skips gitignore/build filters; multiline spans lines. Defaults: content, caseSensitive=true, contextLines=0, maxChars=8500 (8800B max); glob sortBy=path.",
       inputSchema: {
         type: "object",
         properties: {
@@ -751,6 +797,8 @@ export function createAgyFastServer(
                 caseSensitive: { type: "boolean" },
                 contextLines: { type: "integer", minimum: 0, maximum: 10 },
                 maxResults: { type: "integer", minimum: 1, maximum: 200 },
+                maxDepth: { type: "integer", minimum: 1, maximum: 32 },
+                noIgnore: { type: "boolean" },
               },
               required: ["type", "pattern"],
             },
@@ -760,22 +808,14 @@ export function createAgyFastServer(
         required: ["queries"],
       },
     }),
-    async (args) => {
-      const resolved = resolveToolArgs<BatchSearchInput>("batch_search", args);
-      if (!resolved.ok) return { text: resolved.error, isError: true };
-      return runBatchSearch(resolved.value);
-    },
+    wrapTool<BatchSearchInput>("batch_search", runBatchSearch),
   );
   }
 
   if (shouldRegister("apply_edits")) {
     server.registerTool(
     () => applySchemaCompat(buildApplyEditsToolDefinition(hostCompat)),
-    async (args) => {
-      const resolved = resolveToolArgs<ApplyEditsInput>("apply_edits", args);
-      if (!resolved.ok) return { text: resolved.error, isError: true };
-      return runApplyEdits(resolved.value);
-    },
+    wrapTool<ApplyEditsInput>("apply_edits", runApplyEdits),
   );
   }
 
@@ -824,11 +864,7 @@ export function createAgyFastServer(
         },
       },
     }),
-    async (args) => {
-      const resolved = resolveToolArgs<ReadSlicesInput>("read_slices", args);
-      if (!resolved.ok) return { text: resolved.error, isError: true };
-      return runReadSlices(resolved.value);
-    },
+    wrapTool<ReadSlicesInput>("read_slices", runReadSlices),
   );
   }
 
@@ -853,11 +889,7 @@ export function createAgyFastServer(
         required: ["paths"],
       },
     }),
-    async (args) => {
-      const resolved = resolveToolArgs<QuickOutlineInput>("quick_outline", args);
-      if (!resolved.ok) return { text: resolved.error, isError: true };
-      return runQuickOutline(resolved.value);
-    },
+    wrapTool<QuickOutlineInput>("quick_outline", runQuickOutline),
   );
   }
 
@@ -866,7 +898,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "run_checks",
       description:
-        `Batch >=2 independent non-interactive shell commands concurrently (for 1 lightweight command, prefer run_command). outputMode 'compact' (default) hides pass logs, keeps failures; 'full' keeps passing stdout. concurrency default 4. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; commands that cannot start are marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+        `Batch >=2 independent non-interactive shell commands concurrently (1 short cmd: run_command). Windows auto-routes .ps1/PowerShell syntax to PowerShell; shell overrides (auto|powershell|pwsh|cmd). outputMode 'compact' (default) hides pass logs; 'full' keeps stdout. concurrency=4, timeoutSec=60, shared ${MCP_CALL_BUDGET_SEC}s budget. Absolute cwd if no roots/list; command.cwd overrides; name is label. maxChars=8000 (8800B max).`,
       inputSchema: {
         type: "object",
         properties: {
@@ -882,6 +914,7 @@ export function createAgyFastServer(
                 command: { type: "string" },
                 cwd: { type: "string" },
                 timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
+                shell: { type: "string", enum: ["auto", "powershell", "pwsh", "cmd"] },
               },
               required: ["command"],
             },
@@ -889,16 +922,13 @@ export function createAgyFastServer(
           concurrency: { type: "integer", minimum: 1, maximum: 8 },
           timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
           outputMode: { type: "string", enum: ["compact", "full"] },
+          shell: { type: "string", enum: ["auto", "powershell", "pwsh", "cmd"] },
           maxChars: { type: "integer", minimum: 500, maximum: 8800 },
         },
         required: ["commands"],
       },
     }),
-    async (args) => {
-      const resolved = resolveToolArgs<RunChecksInput>("run_checks", args);
-      if (!resolved.ok) return { text: resolved.error, isError: true };
-      return runChecks(resolved.value);
-    },
+    wrapTool<RunChecksInput>("run_checks", runChecks),
   );
   }
 

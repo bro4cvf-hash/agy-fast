@@ -16,6 +16,7 @@ function runCliSubprocess(
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [MCP_SERVER_SCRIPT, "--cli", ...args], {
       cwd: options.cwd,
+      env: { ...process.env, AGY_FAST_FEEDBACK: "off" },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -523,5 +524,105 @@ describe("agy-fast --cli direct runner", () => {
     );
     assert.equal(code, 0, errText);
     assert.equal(await fs.readFile(inProcTarget, "utf8"), "export const ip = 2;\n");
+  });
+
+  it("supports --max-depth on --cli search and --shell on --cli check", async () => {
+    const runInProc = async (
+      args: string[],
+      cwd: string,
+    ): Promise<{ code: number; stdout: string; stderr: string }> => {
+      const stdinStream = Object.assign(new PassThrough(), { isTTY: true });
+      const outStream = new PassThrough();
+      const errStream = new PassThrough();
+      let stdout = "";
+      let stderr = "";
+      outStream.on("data", (d) => (stdout += d.toString("utf8")));
+      errStream.on("data", (d) => (stderr += d.toString("utf8")));
+      const code = await runAgyFastCli(args, {
+        cwd,
+        stdin: stdinStream,
+        stdout: outStream,
+        stderr: errStream,
+      });
+      return { code, stdout, stderr };
+    };
+
+    // 1. --max-depth 1 restricts glob matches to top-level files
+    const depthDir = path.join(tmpDir, "depth-test");
+    await fs.mkdir(path.join(depthDir, "nested", "deep"), { recursive: true });
+    await fs.writeFile(path.join(depthDir, "top.txt"), "top\n", "utf8");
+    await fs.writeFile(path.join(depthDir, "nested", "mid.txt"), "mid\n", "utf8");
+    await fs.writeFile(path.join(depthDir, "nested", "deep", "bottom.txt"), "bottom\n", "utf8");
+
+    const depthRes = await runInProc(["search", "--max-depth", "1", "--glob", "*"], depthDir);
+    assert.equal(depthRes.code, 0, depthRes.stderr);
+    assert.match(depthRes.stdout, /top\.txt/);
+    assert.doesNotMatch(depthRes.stdout, /mid\.txt/);
+    assert.doesNotMatch(depthRes.stdout, /bottom\.txt/);
+
+    // 2. --shell cmd / --shell powershell execute commands, and --shell bogus fails with exit code 1
+    const cmdRes = await runInProc(
+      ["check", "--full", "--shell", "cmd", 'node -e "console.log(\'CMD_SHELL_OK\')"'],
+      tmpDir,
+    );
+    assert.equal(cmdRes.code, 0, cmdRes.stderr);
+    assert.match(cmdRes.stdout, /CMD_SHELL_OK/);
+
+    const psRes = await runInProc(
+      ["check", "--full", "--shell=PowerShell", 'node -e "console.log(\'PS_SHELL_OK\')"'],
+      tmpDir,
+    );
+    assert.equal(psRes.code, 0, psRes.stderr);
+    assert.match(psRes.stdout, /PS_SHELL_OK/);
+
+    const bogusShellRes = await runInProc(
+      ["check", "--shell", "bogus", 'node -e "console.log(1)"'],
+      tmpDir,
+    );
+    assert.equal(bogusShellRes.code, 1);
+    assert.match(bogusShellRes.stderr, /Invalid --shell: bogus/);
+  });
+
+  it("supports --no-ignore on --cli search to search inside ignored build/ directories", async () => {
+    const runInProc = async (
+      args: string[],
+      cwd: string,
+    ): Promise<{ code: number; stdout: string; stderr: string }> => {
+      const stdinStream = Object.assign(new PassThrough(), { isTTY: true });
+      const outStream = new PassThrough();
+      const errStream = new PassThrough();
+      let stdout = "";
+      let stderr = "";
+      outStream.on("data", (d) => (stdout += d.toString("utf8")));
+      errStream.on("data", (d) => (stderr += d.toString("utf8")));
+      const code = await runAgyFastCli(args, {
+        cwd,
+        stdin: stdinStream,
+        stdout: outStream,
+        stderr: errStream,
+      });
+      return { code, stdout, stderr };
+    };
+
+    const ignoreDir = path.join(tmpDir, "noignore-test");
+    await fs.mkdir(path.join(ignoreDir, "build"), { recursive: true });
+    await fs.writeFile(path.join(ignoreDir, ".gitignore"), "build/\n", "utf8");
+    await fs.writeFile(
+      path.join(ignoreDir, "build", "generated.ts"),
+      "export const BUILD_MARKER_TOKEN = 'FOUND_IN_BUILD';\n",
+      "utf8",
+    );
+
+    const defaultRes = await runInProc(["search", "--text", "BUILD_MARKER_TOKEN"], ignoreDir);
+    assert.equal(defaultRes.code, 0, defaultRes.stderr);
+    assert.doesNotMatch(defaultRes.stdout, /FOUND_IN_BUILD/);
+
+    const noIgnoreRes = await runInProc(
+      ["search", "--no-ignore", "--text", "BUILD_MARKER_TOKEN"],
+      ignoreDir,
+    );
+    assert.equal(noIgnoreRes.code, 0, noIgnoreRes.stderr);
+    assert.match(noIgnoreRes.stdout, /build\/generated\.ts/);
+    assert.match(noIgnoreRes.stdout, /FOUND_IN_BUILD/);
   });
 });

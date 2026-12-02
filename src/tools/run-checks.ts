@@ -8,7 +8,12 @@ import {
   withValidationExample,
   type CorruptedItem,
 } from "../utils/arg-validation.js";
-import { MCP_CALL_BUDGET_SEC, runShellCommandAsync, type ExecResult } from "../utils/exec-utils.js";
+import {
+  MCP_CALL_BUDGET_SEC,
+  runShellCommandAsync,
+  type ExecResult,
+  type ShellPreference,
+} from "../utils/exec-utils.js";
 import { resolvePath } from "../utils/fs-utils.js";
 import {
   DEFAULT_INLINE_MAX_BYTES,
@@ -34,6 +39,7 @@ export interface CheckCommandSpec {
   command: string;
   cwd?: string;
   timeoutSec?: number;
+  shell?: ShellPreference;
 }
 
 export interface RunChecksInput {
@@ -43,6 +49,7 @@ export interface RunChecksInput {
   timeoutSec?: number;
   outputMode?: "compact" | "full";
   maxChars?: number;
+  shell?: ShellPreference;
 }
 
 interface NormalizedCommand {
@@ -51,6 +58,32 @@ interface NormalizedCommand {
   command: string;
   cwd: string;
   timeoutMs: number;
+  shell?: ShellPreference;
+}
+
+const VALID_SHELL_PREFERENCES = new Set<ShellPreference>(["auto", "powershell", "pwsh", "cmd"]);
+
+function parseShellPreference(
+  raw: unknown,
+  fieldLabel: string,
+): { ok: true; value: ShellPreference | undefined } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof raw !== "string") {
+    return {
+      ok: false,
+      error: `Error: '${fieldLabel}' must be one of: auto, powershell, pwsh, cmd.`,
+    };
+  }
+  const normalized = raw.trim().toLowerCase() as ShellPreference;
+  if (!VALID_SHELL_PREFERENCES.has(normalized)) {
+    return {
+      ok: false,
+      error: `Error: '${fieldLabel}' must be one of: auto, powershell, pwsh, cmd (received ${JSON.stringify(raw)}).`,
+    };
+  }
+  return { ok: true, value: normalized };
 }
 
 interface CheckRunOutcome {
@@ -173,6 +206,12 @@ export async function runChecks(
   const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8_000);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
 
+  const parsedDefaultShell = parseShellPreference(input.shell, "shell");
+  if (!parsedDefaultShell.ok) {
+    return { text: parsedDefaultShell.error, isError: true };
+  }
+  const defaultShell = parsedDefaultShell.value;
+
   const normalized: NormalizedCommand[] = [];
   for (let i = 0; i < rawCommands.length; i++) {
     const raw = rawCommands[i];
@@ -192,6 +231,10 @@ export async function runChecks(
         text: `Error: commands[${i}].cwd must be a string path.`,
         isError: true,
       };
+    }
+    const parsedSpecShell = parseShellPreference(spec.shell, `commands[${i}].shell`);
+    if (!parsedSpecShell.ok) {
+      return { text: parsedSpecShell.error, isError: true };
     }
     const trimmedSpecCwd = spec.cwd?.trim() || "";
     const cmdCwd = trimmedSpecCwd ? resolvePath(trimmedSpecCwd, baseCwd) : baseCwd;
@@ -223,6 +266,7 @@ export async function runChecks(
       command: spec.command.trim(),
       cwd: cmdCwd,
       timeoutMs: cmdTimeoutSec * 1000,
+      shell: parsedSpecShell.value ?? defaultShell,
     });
   }
 
@@ -242,6 +286,7 @@ export async function runChecks(
       const result = await runShellCommandAsync(spec.command, {
         cwd: spec.cwd,
         timeoutMs: Math.min(spec.timeoutMs, remainingMs),
+        shell: spec.shell,
       });
       const passed = !result.error && !result.timedOut && result.exitCode === 0;
       return { spec, result, passed };

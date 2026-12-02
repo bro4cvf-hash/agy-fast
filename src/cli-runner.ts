@@ -12,6 +12,8 @@ import {
   type ReadSlicesInput,
 } from "./tools/read-slices.js";
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
+import { type ShellPreference } from "./utils/exec-utils.js";
+import { runFeedbackCli } from "./utils/feedback-cli.js";
 import { detectUtf16Bom, resolvePath } from "./utils/fs-utils.js";
 
 export type CliCanonicalTool =
@@ -65,10 +67,11 @@ export function formatCliUsage(): string {
     "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
     "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
-    "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
+    "                          [--context <0..10>] [--max-results <N>] [--max-depth <N>] [-i|--ignore-case] [--multiline] [--no-ignore]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
-    "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>]",
+    "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>] [--shell auto|powershell|pwsh|cmd]",
     "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] (JSON via --json, --file/--from-file, or stdin)",
+    "  feedback | fb           <list|status|add|dismiss|resolve|render> [options] (manage evolution feedback store)",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
@@ -220,8 +223,10 @@ interface SearchQueryModifiers {
   sortBy?: "path" | "mtime";
   contextLines?: number;
   maxResults?: number;
+  maxDepth?: number;
   caseSensitive?: boolean;
   multiline?: boolean;
+  noIgnore?: boolean;
 }
 
 function applySearchModifiers(
@@ -245,11 +250,17 @@ function applySearchModifiers(
     ...(mods.maxResults !== undefined && q.maxResults === undefined
       ? { maxResults: mods.maxResults }
       : {}),
+    ...(mods.maxDepth !== undefined && q.maxDepth === undefined
+      ? { maxDepth: mods.maxDepth }
+      : {}),
     ...(mods.caseSensitive !== undefined && q.caseSensitive === undefined
       ? { caseSensitive: mods.caseSensitive }
       : {}),
     ...(mods.multiline !== undefined && q.multiline === undefined
       ? { multiline: mods.multiline }
+      : {}),
+    ...(mods.noIgnore !== undefined && q.noIgnore === undefined
+      ? { noIgnore: mods.noIgnore }
       : {}),
   };
 }
@@ -284,9 +295,11 @@ const VALUE_LONG_FLAGS = new Set([
   "--sort-by",
   "--context",
   "--max-results",
+  "--max-depth",
   "--outline",
   "--concurrency",
   "--timeout",
+  "--shell",
   "--verify",
   "--verify-timeout",
   "--max-verify-chars",
@@ -294,14 +307,21 @@ const VALUE_LONG_FLAGS = new Set([
 
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
-    "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
+    "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results --max-depth -i --ignore-case --multiline --no-ignore --max-chars --json --file --from-file --stdin",
   quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
   read_slices: "--cwd --outline -o --max-chars --json --file --from-file --stdin",
   apply_edits:
     "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
   run_checks:
-    "--cwd --compact --full --output-mode --concurrency --timeout --max-chars --json --file --from-file --stdin",
+    "--cwd --compact --full --output-mode --concurrency --timeout --shell --max-chars --json --file --from-file --stdin",
 };
+
+const VALID_SHELL_PREFERENCES = new Set<ShellPreference>([
+  "auto",
+  "powershell",
+  "pwsh",
+  "cmd",
+]);
 
 interface ParsedCliOptions {
   showHelp: boolean;
@@ -322,6 +342,7 @@ interface ParsedCliOptions {
   outputMode?: "compact" | "full";
   concurrency?: number;
   timeoutSec?: number;
+  shell?: ShellPreference;
   // edit flags
   bestEffort?: boolean;
   dryRun?: boolean;
@@ -502,12 +523,20 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         pendingMods.maxResults = parseIntFlag(arg, consumeValue());
         continue;
       }
+      if (arg === "--max-depth") {
+        pendingMods.maxDepth = parseIntFlag(arg, consumeValue());
+        continue;
+      }
       if (arg === "--ignore-case" || arg === "-i") {
         pendingMods.caseSensitive = false;
         continue;
       }
       if (arg === "--multiline") {
         pendingMods.multiline = true;
+        continue;
+      }
+      if (arg === "--no-ignore") {
+        pendingMods.noIgnore = true;
         continue;
       }
     } else if (tool === "read_slices") {
@@ -538,6 +567,16 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
       }
       if (arg === "--timeout") {
         opts.timeoutSec = parseIntFlag(arg, consumeValue());
+        continue;
+      }
+      if (arg === "--shell") {
+        const rawShell = consumeValue().trim().toLowerCase();
+        if (!VALID_SHELL_PREFERENCES.has(rawShell as ShellPreference)) {
+          throw new Error(
+            `Invalid --shell: ${rawShell} (expected auto, powershell, pwsh, or cmd)`,
+          );
+        }
+        opts.shell = rawShell as ShellPreference;
         continue;
       }
     } else if (tool === "apply_edits") {
@@ -601,10 +640,14 @@ export async function runAgyFastCli(
   }
 
   const rest = argv.slice(1);
+  if (cmdArg.trim().toLowerCase() === "feedback" || cmdArg.trim().toLowerCase() === "fb") {
+    return runFeedbackCli(rest, { stdout, stderr, cwd: defaultCwd });
+  }
+
   const tool = resolveCliToolAlias(cmdArg);
   if (!tool) {
     stderr.write(
-      `Error: unknown --cli command '${cmdArg}'. Expected one of: search, outline, slice, edit, check (or --help).\n`,
+      `Error: unknown --cli command '${cmdArg}'. Expected one of: search, outline, slice, edit, check, feedback (or --help).\n`,
     );
     return 1;
   }
@@ -854,6 +897,7 @@ export async function runAgyFastCli(
         ...(opts.outputMode !== undefined ? { outputMode: opts.outputMode } : {}),
         ...(opts.concurrency !== undefined ? { concurrency: opts.concurrency } : {}),
         ...(opts.timeoutSec !== undefined ? { timeoutSec: opts.timeoutSec } : {}),
+        ...(opts.shell !== undefined ? { shell: opts.shell } : {}),
         ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
       };
     } else {
@@ -869,6 +913,7 @@ export async function runAgyFastCli(
         ...(opts.outputMode !== undefined ? { outputMode: opts.outputMode } : {}),
         ...(opts.concurrency !== undefined ? { concurrency: opts.concurrency } : {}),
         ...(opts.timeoutSec !== undefined ? { timeoutSec: opts.timeoutSec } : {}),
+        ...(opts.shell !== undefined ? { shell: opts.shell } : {}),
         ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
       };
     }

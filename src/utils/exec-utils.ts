@@ -13,11 +13,14 @@ export interface ExecResult {
   error?: string;
 }
 
+export type ShellPreference = "auto" | "powershell" | "pwsh" | "cmd";
+
 export interface ExecOptions {
   cwd: string;
   timeoutMs: number;
   maxOutputBytes?: number;
   env?: NodeJS.ProcessEnv;
+  shell?: ShellPreference;
 }
 
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024; // 1 MiB
@@ -653,15 +656,184 @@ function stripQuotedSpans(command: string, stripDoubleQuotes: boolean): string {
 }
 
 /**
+ * Quote-aware scan that detects whether any statement in `command` invokes a
+ * `.ps1` script in command position (e.g. `.\scripts\foo.ps1 arg`,
+ * `"C:\my scripts\foo.ps1"`, `& ".\foo.ps1"`, `echo hi; .\foo.ps1`) while
+ * ignoring `.ps1` paths passed as arguments or inside quoted strings.
+ */
+function hasCommandPositionPs1Script(command: string): boolean {
+  let quote: '"' | "'" | null = null;
+  let atCommandStart = true;
+
+  for (let i = 0; i < command.length; ) {
+    const ch = command[i]!;
+    const next = command[i + 1];
+
+    if (quote === "'") {
+      if (ch === "'") {
+        if (next === "'") {
+          i += 2;
+        } else {
+          quote = null;
+          i++;
+        }
+      } else {
+        i++;
+      }
+      continue;
+    }
+
+    if (quote === '"') {
+      if ((ch === "\\" || ch === "`") && (next === ch || next === '"')) {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        if (next === '"') {
+          i += 2;
+        } else {
+          quote = null;
+          i++;
+        }
+      } else {
+        i++;
+      }
+      continue;
+    }
+
+    if (atCommandStart) {
+      if (ch === " " || ch === "\t") {
+        i++;
+        continue;
+      }
+      if (
+        ch === ";" ||
+        ch === "|" ||
+        ch === "&" ||
+        ch === "(" ||
+        ch === "{" ||
+        ch === "\r" ||
+        ch === "\n"
+      ) {
+        i++;
+        continue;
+      }
+      // Read the first token at command start (supporting quoted and unquoted segments)
+      let token = "";
+      let tokQuote: '"' | "'" | null = null;
+      while (i < command.length) {
+        const c = command[i]!;
+        const n = command[i + 1];
+        if (tokQuote === "'") {
+          if (c === "'") {
+            if (n === "'") {
+              token += "'";
+              i += 2;
+            } else {
+              tokQuote = null;
+              i++;
+            }
+          } else {
+            token += c;
+            i++;
+          }
+          continue;
+        }
+        if (tokQuote === '"') {
+          if ((c === "\\" || c === "`") && (n === c || n === '"')) {
+            token += n!;
+            i += 2;
+            continue;
+          }
+          if (c === '"') {
+            if (n === '"') {
+              token += '"';
+              i += 2;
+            } else {
+              tokQuote = null;
+              i++;
+            }
+          } else {
+            token += c;
+            i++;
+          }
+          continue;
+        }
+        if (c === "'") {
+          tokQuote = "'";
+          i++;
+          continue;
+        }
+        if (c === '"') {
+          tokQuote = '"';
+          i++;
+          continue;
+        }
+        if (
+          c === " " ||
+          c === "\t" ||
+          c === "\r" ||
+          c === "\n" ||
+          c === ";" ||
+          c === "|" ||
+          c === "&" ||
+          c === "(" ||
+          c === ")" ||
+          c === "{" ||
+          c === "}"
+        ) {
+          break;
+        }
+        token += c;
+        i++;
+      }
+      if (token.length > 4 && token.toLowerCase().endsWith(".ps1")) {
+        return true;
+      }
+      atCommandStart = false;
+      continue;
+    }
+
+    if (ch === "'") {
+      quote = "'";
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      quote = '"';
+      i++;
+      continue;
+    }
+    if (
+      ch === ";" ||
+      ch === "|" ||
+      ch === "&" ||
+      ch === "(" ||
+      ch === "{" ||
+      ch === "\r" ||
+      ch === "\n"
+    ) {
+      atCommandStart = true;
+    }
+    i++;
+  }
+
+  return false;
+}
+
+/**
  * Detects whether a Windows command uses PowerShell syntax (`$env:VAR`, automatic
- * variables, subexpressions, PascalCase `Verb-Noun` cmdlets, or unquoted `; `
- * statement chaining outside cmd.exe / PowerShell 5.1-incompatible constructs)
- * so cross-platform/cmd commands keep fast `cmd.exe` execution without altering
- * quoting behavior.
+ * variables, subexpressions, PascalCase `Verb-Noun` cmdlets, `.ps1` scripts in
+ * command position, or unquoted `; ` statement chaining outside cmd.exe /
+ * PowerShell 5.1-incompatible constructs) so cross-platform/cmd commands keep
+ * fast `cmd.exe` execution without altering quoting behavior.
  */
 export function needsPowerShellOnWindows(command: string): boolean {
   if (!command || EXPLICIT_POWERSHELL_INVOCATION_RE.test(command)) {
     return false;
+  }
+  if (hasCommandPositionPs1Script(command)) {
+    return true;
   }
   const withoutSingle = stripQuotedSpans(command, false);
   if (WINDOWS_PS_DOUBLE_QUOTABLE_VAR_RE.test(withoutSingle)) {
@@ -678,8 +850,10 @@ export function needsPowerShellOnWindows(command: string): boolean {
 /**
  * Prepends `&` when a PowerShell command starts with a quoted executable path
  * followed by whitespace + arguments (e.g. `"C:\Program Files\nodejs\node.exe" -v`),
- * while leaving PowerShell string expressions (`"$Env:PATH".Split(';')`,
- * `"$Env:FOO" > out.txt`, `'it''s' + $Env:FOO`, etc.) untouched.
+ * or a quoted `.ps1` script path (even with no trailing arguments or followed by
+ * `|`, `;`, redirection, or EOL), while leaving PowerShell string expressions
+ * (`"$Env:PATH".Split(';')`, `"$Env:FOO" > out.txt`, `'it''s' + $Env:FOO`, etc.)
+ * untouched.
  */
 export function formatPowerShellCommand(command: string): string {
   const trimmed = command.trim();
@@ -699,8 +873,13 @@ export function formatPowerShellCommand(command: string): string {
         idx += 2;
         continue;
       }
+      const inner = trimmed.slice(1, idx);
+      const isPs1Script = inner.length > 4 && inner.toLowerCase().endsWith(".ps1");
       const afterQuote = trimmed.slice(idx + 1);
       const rest = afterQuote.replace(/^[ \t]+/, "");
+      if (isPs1Script && (!rest || /^[\r\n]/.test(rest) || /^(?:[|;&]|(?:[1-6*])?>)/.test(rest))) {
+        return `& ${trimmed}`;
+      }
       if (rest.length === afterQuote.length || !rest || /^[\r\n]/.test(rest)) {
         return command;
       }
@@ -879,7 +1058,60 @@ export async function runShellCommandAsync(
     ...options,
     env: withNonInteractiveGitEnv(options.env),
   };
+  const shellPref = options.shell ?? "auto";
   if (process.platform === "win32") {
+    if (shellPref === "cmd") {
+      return spawnAndCollect(command, [], true, effectiveOptions);
+    }
+    if (shellPref === "powershell") {
+      const explicitPs = extractExplicitWindowsPowerShellInvocation(command);
+      const script = explicitPs ? explicitPs.script : command;
+      const psBin = await resolveWindowsPowerShell();
+      if (!psBin) {
+        return {
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          durationMs: 0,
+          stdout: "",
+          stderr: "",
+          truncated: false,
+          error: "PowerShell (pwsh or powershell.exe) is not available on PATH",
+        };
+      }
+      const utf8Command = buildPowerShellUtf8Command(script);
+      return spawnAndCollect(
+        cachedWindowsPowerShellExecPath ?? psBin,
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
+        false,
+        effectiveOptions,
+      );
+    }
+    if (shellPref === "pwsh") {
+      const explicitPs = extractExplicitWindowsPowerShellInvocation(command);
+      const script =
+        explicitPs && explicitPs.requestedBin === "pwsh" ? explicitPs.script : command;
+      const pwshPath = await resolveExplicitWindowsPowerShellExecPath("pwsh");
+      if (!pwshPath) {
+        return {
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          durationMs: 0,
+          stdout: "",
+          stderr: "",
+          truncated: false,
+          error: "pwsh is not available on PATH",
+        };
+      }
+      const utf8Command = buildPowerShellUtf8Command(script);
+      return spawnAndCollect(
+        pwshPath,
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
+        false,
+        effectiveOptions,
+      );
+    }
     const effectiveCommand = unwrapTrivialWindowsPowerShellCommand(command);
     const explicitPs = extractExplicitWindowsPowerShellInvocation(effectiveCommand);
     if (explicitPs) {
@@ -909,6 +1141,15 @@ export async function runShellCommandAsync(
       }
     }
     return spawnAndCollect(effectiveCommand, [], true, effectiveOptions);
+  }
+  if (shellPref === "pwsh") {
+    const utf8Command = buildPowerShellUtf8Command(command);
+    return spawnAndCollect(
+      "pwsh",
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
+      false,
+      effectiveOptions,
+    );
   }
   return spawnAndCollect(command, [], true, effectiveOptions);
 }

@@ -2,8 +2,8 @@
 
 
 // src/session-start.ts
-import { promises as fs4 } from "node:fs";
-import path6 from "node:path";
+import { promises as fs5 } from "node:fs";
+import path7 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/utils/output-filter.ts
@@ -1584,17 +1584,171 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
   return assembled;
 }
 
-// src/utils/session-workspace.ts
-import fs2 from "node:fs";
+// src/utils/feedback-store.ts
+import fsSync from "node:fs";
+import { promises as fs2 } from "node:fs";
 import os3 from "node:os";
 import path4 from "node:path";
+var STORE_DIR_NAME = ".agy-fast";
+var STORE_FILE_NAME = "feedback-store.json";
+var RECURRING_SESSION_THRESHOLD = 2;
+var IMMEDIATE_CATEGORIES = /* @__PURE__ */ new Set([
+  "crash",
+  "arg_corruption",
+  "idea"
+]);
+function getHomeDir(env = process.env) {
+  if (process.platform === "win32") {
+    const driveHome = env.HOMEDRIVE && env.HOMEPATH ? `${env.HOMEDRIVE}${env.HOMEPATH}` : "";
+    return env.USERPROFILE || driveHome || env.HOME || os3.homedir();
+  }
+  return env.HOME || env.USERPROFILE || os3.homedir();
+}
+function getFeedbackCacheConfigPath(env = process.env) {
+  const custom = env.AGY_FAST_CACHE_DIR?.trim();
+  const cacheDir = custom ? path4.resolve(custom) : path4.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
+  return path4.join(cacheDir, "config.json");
+}
+function isFeedbackDisabled(env = process.env) {
+  const raw = env.AGY_FAST_FEEDBACK?.trim().toLowerCase();
+  return raw === "off" || raw === "0" || raw === "false" || raw === "disabled";
+}
+function isDirectorySync(targetPath) {
+  try {
+    return fsSync.statSync(targetPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+function isDevSourceRepoSync(dir) {
+  try {
+    return fsSync.existsSync(path4.join(dir, "package.json")) && fsSync.existsSync(path4.join(dir, "src", "mcp-server-core.ts"));
+  } catch {
+    return false;
+  }
+}
+function resolveFeedbackRepoDir(options) {
+  const env = options?.env ?? process.env;
+  if (isFeedbackDisabled(env)) return null;
+  if (options?.explicitRepoDir?.trim()) {
+    const resolved = path4.resolve(options.explicitRepoDir.trim());
+    return isDirectorySync(resolved) ? resolved : null;
+  }
+  const envRepo = env.AGY_FAST_FEEDBACK_REPO?.trim();
+  if (envRepo) {
+    const resolved = path4.resolve(envRepo);
+    return isDirectorySync(resolved) ? resolved : null;
+  }
+  try {
+    const cfgPath = getFeedbackCacheConfigPath(env);
+    const raw = fsSync.readFileSync(cfgPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.feedbackRepoDir === "string" && parsed.feedbackRepoDir.trim()) {
+      const resolved = path4.resolve(parsed.feedbackRepoDir.trim());
+      if (isDirectorySync(resolved)) return resolved;
+    }
+  } catch {
+  }
+  if (options?.pluginRoot?.trim()) {
+    const resolved = path4.resolve(options.pluginRoot.trim());
+    if (isDevSourceRepoSync(resolved)) return resolved;
+  }
+  return null;
+}
+function getFeedbackStorePath(repoDir) {
+  return path4.join(repoDir, STORE_DIR_NAME, STORE_FILE_NAME);
+}
+function isSurfacedItem(item) {
+  if (item.status !== "open") return false;
+  if (item.regressed) return true;
+  if (item.severity === "high" || IMMEDIATE_CATEGORIES.has(item.category)) {
+    return item.count >= 1;
+  }
+  return item.sessionCount >= RECURRING_SESSION_THRESHOLD;
+}
+function createEmptyStore(nowIso = (/* @__PURE__ */ new Date()).toISOString()) {
+  return {
+    version: 1,
+    updatedAt: nowIso,
+    items: {}
+  };
+}
+async function readFeedbackStore(repoDir) {
+  const storePath = getFeedbackStorePath(repoDir);
+  try {
+    const raw = await fs2.readFile(storePath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && parsed.items && typeof parsed.items === "object" && !Array.isArray(parsed.items)) {
+      return {
+        version: 1,
+        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
+        items: parsed.items
+      };
+    }
+  } catch {
+  }
+  return createEmptyStore();
+}
+function severityRank(item) {
+  if (item.regressed) return 0;
+  if (item.severity === "high") return 1;
+  if (item.severity === "medium") return 2;
+  return 3;
+}
+function sortItemsForDisplay(items) {
+  return [...items].sort((a, b) => {
+    const sr = severityRank(a) - severityRank(b);
+    if (sr !== 0) return sr;
+    if (b.sessionCount !== a.sessionCount) return b.sessionCount - a.sessionCount;
+    if (b.count !== a.count) return b.count - a.count;
+    return b.lastSeen.localeCompare(a.lastSeen);
+  });
+}
+function canonicalizeForCompare(dir) {
+  try {
+    const real = fsSync.realpathSync(dir);
+    return process.platform === "win32" ? real.toLowerCase() : real;
+  } catch {
+    const resolved = path4.resolve(dir);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  }
+}
+function isSameDirectory(dirA, dirB) {
+  return canonicalizeForCompare(dirA) === canonicalizeForCompare(dirB);
+}
+async function formatSessionStartFeedbackDigest(repoDir, workspaceDir) {
+  if (!isSameDirectory(repoDir, workspaceDir)) {
+    return null;
+  }
+  const store = await readFeedbackStore(repoDir);
+  const surfaced = sortItemsForDisplay(
+    Object.values(store.items).filter(isSurfacedItem)
+  );
+  if (surfaced.length === 0) return null;
+  const regCount = surfaced.filter((i) => i.regressed).length;
+  const highCount = surfaced.filter(
+    (i) => !i.regressed && (i.severity === "high" || IMMEDIATE_CATEGORIES.has(i.category))
+  ).length;
+  const recCount = surfaced.length - regCount - highCount;
+  const breakdown = [];
+  if (regCount > 0) breakdown.push(`${regCount} regression`);
+  if (highCount > 0) breakdown.push(`${highCount} high/idea`);
+  if (recCount > 0) breakdown.push(`${recCount} recurring`);
+  const topPreview = surfaced.slice(0, 2).map((i) => `${i.id}: ${i.title}`).join("; ");
+  return `[agy-fast evolution] ${surfaced.length} surfaced item(s) (${breakdown.join(", ")}) in feedback.md \u2014 run /evolve to triage & fix. Top: ${topPreview}`;
+}
+
+// src/utils/session-workspace.ts
+import fs3 from "node:fs";
+import os4 from "node:os";
+import path5 from "node:path";
 function isFullAbsolutePath(dirPath) {
-  return process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(dirPath) : path4.isAbsolute(dirPath);
+  return process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(dirPath) : path5.isAbsolute(dirPath);
 }
 function canonicalizeDirSync(dirPath) {
-  const resolved = path4.resolve(dirPath);
+  const resolved = path5.resolve(dirPath);
   try {
-    return typeof fs2.realpathSync.native === "function" ? fs2.realpathSync.native(resolved) : fs2.realpathSync(resolved);
+    return typeof fs3.realpathSync.native === "function" ? fs3.realpathSync.native(resolved) : fs3.realpathSync(resolved);
   } catch {
     return resolved;
   }
@@ -1603,8 +1757,8 @@ function isSameOrSubdir(candidate, root) {
   const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
   const normCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
   const normRoot = caseInsensitive ? root.toLowerCase() : root;
-  const rel = path4.relative(normRoot, normCandidate);
-  return rel === "" || rel !== ".." && !rel.startsWith(`..${path4.sep}`) && !path4.isAbsolute(rel);
+  const rel = path5.relative(normRoot, normCandidate);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path5.sep}`) && !path5.isAbsolute(rel);
 }
 function isInstalledPluginPath(dirPath) {
   const posix = dirPath.replace(/\\/g, "/");
@@ -1614,19 +1768,19 @@ function isInstalledPluginPath(dirPath) {
 }
 function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.env, options = {}) {
   const allowLinkedDevCheckout = options.allowLinkedDevCheckout === true;
-  const resolvedCandidate = path4.resolve(candidateDir);
+  const resolvedCandidate = path5.resolve(candidateDir);
   const canonCandidate = canonicalizeDirSync(resolvedCandidate);
   for (const envRoot of [env.PLUGIN_ROOT, env.AGY_PLUGIN_ROOT]) {
     if (typeof envRoot === "string" && envRoot.trim()) {
       const trimmedEnvRoot = envRoot.trim();
-      const resolvedEnvRoot = path4.resolve(trimmedEnvRoot);
+      const resolvedEnvRoot = path5.resolve(trimmedEnvRoot);
       const canonEnvRoot = canonicalizeDirSync(resolvedEnvRoot);
       if (isSameOrSubdir(canonCandidate, canonEnvRoot)) {
         if (!allowLinkedDevCheckout) {
           return trimmedEnvRoot;
         }
-        const isDevCheckout = fs2.existsSync(
-          path4.join(canonEnvRoot, "src", "mcp-server.ts")
+        const isDevCheckout = fs3.existsSync(
+          path5.join(canonEnvRoot, "src", "mcp-server.ts")
         );
         if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
           return trimmedEnvRoot;
@@ -1634,10 +1788,10 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
       }
     }
   }
-  const resolvedScriptRoot = path4.resolve(scriptPluginRoot);
+  const resolvedScriptRoot = path5.resolve(scriptPluginRoot);
   const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
   if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs2.existsSync(path4.join(canonScriptRoot, "plugin.json")) && !fs2.existsSync(path4.join(canonScriptRoot, "src", "mcp-server.ts"));
+    const isRuntimeOnlyInstall = fs3.existsSync(path5.join(canonScriptRoot, "plugin.json")) && !fs3.existsSync(path5.join(canonScriptRoot, "src", "mcp-server.ts"));
     if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
       return scriptPluginRoot;
     }
@@ -1651,13 +1805,13 @@ function resolveHomeFromEnv(env) {
   const driveHome = process.platform === "win32" && typeof env.HOMEDRIVE === "string" && typeof env.HOMEPATH === "string" && env.HOMEDRIVE.trim() && env.HOMEPATH.trim() ? `${env.HOMEDRIVE.trim()}${env.HOMEPATH.trim()}` : "";
   for (const cand of [env.HOME, env.USERPROFILE, driveHome]) {
     if (typeof cand === "string" && cand.trim() && isFullAbsolutePath(cand.trim())) {
-      return path4.resolve(cand.trim());
+      return path5.resolve(cand.trim());
     }
   }
   try {
-    const osHome = os3.homedir();
+    const osHome = os4.homedir();
     if (osHome && isFullAbsolutePath(osHome)) {
-      return path4.resolve(osHome);
+      return path5.resolve(osHome);
     }
   } catch {
   }
@@ -1669,13 +1823,13 @@ function expandLeadingTilde(rawPath, env) {
   }
   if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
     const home = resolveHomeFromEnv(env);
-    return home ? path4.join(home, rawPath.slice(2)) : rawPath;
+    return home ? path5.join(home, rawPath.slice(2)) : rawPath;
   }
   return rawPath;
 }
 function isExistingDirectorySync(dirPath) {
   try {
-    return fs2.statSync(dirPath).isDirectory();
+    return fs3.statSync(dirPath).isDirectory();
   } catch {
     return false;
   }
@@ -1704,7 +1858,7 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
   for (const item of rawExplicit) {
     const expanded = expandLeadingTilde(item, env);
     if (!isFullAbsolutePath(expanded)) continue;
-    const resolved = path4.resolve(expanded);
+    const resolved = path5.resolve(expanded);
     if (isExistingDirectorySync(resolved)) {
       validExplicitRoots.push(resolved);
     }
@@ -1727,7 +1881,7 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
   }
   const rawCwd = typeof payload.cwd === "string" ? payload.cwd.trim() : "";
   const expandedCwd = rawCwd ? expandLeadingTilde(rawCwd, env) : "";
-  const resolvedCwd = expandedCwd && isFullAbsolutePath(expandedCwd) ? path4.resolve(expandedCwd) : "";
+  const resolvedCwd = expandedCwd && isFullAbsolutePath(expandedCwd) ? path5.resolve(expandedCwd) : "";
   const validCwd = resolvedCwd && isExistingDirectorySync(resolvedCwd) && !isPluginInstallDir(resolvedCwd, scriptPluginRoot, env, {
     allowLinkedDevCheckout: true
   }) ? resolvedCwd : "";
@@ -1752,13 +1906,13 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
 // src/utils/updater-core.ts
 import crypto from "node:crypto";
 import { spawn as spawn2 } from "node:child_process";
-import { promises as fs3, realpathSync } from "node:fs";
-import os4 from "node:os";
-import path5 from "node:path";
+import { promises as fs4, realpathSync } from "node:fs";
+import os5 from "node:os";
+import path6 from "node:path";
 var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
-function getHomeDir(env = process.env, platform = process.platform) {
+function getHomeDir2(env = process.env, platform = process.platform) {
   if (platform === "win32") {
     const userProfile = env.USERPROFILE?.trim();
     if (userProfile) return userProfile;
@@ -1766,19 +1920,19 @@ function getHomeDir(env = process.env, platform = process.platform) {
     if (driveHome) return driveHome;
     const home = env.HOME?.trim();
     if (home) return home;
-    return os4.homedir();
+    return os5.homedir();
   }
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || os4.homedir();
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os5.homedir();
 }
 function canonicalizePathForStateKey(targetPath, platform = process.platform) {
-  const resolved = path5.resolve(targetPath);
+  const resolved = path6.resolve(targetPath);
   const tail = [];
   let cur = resolved;
   let canonical = resolved;
   while (true) {
     try {
       const real = typeof realpathSync.native === "function" ? realpathSync.native(cur) : realpathSync(cur);
-      canonical = tail.length > 0 ? path5.join(real, ...tail.reverse()) : real;
+      canonical = tail.length > 0 ? path6.join(real, ...tail.reverse()) : real;
       break;
     } catch (err) {
       const code = err?.code;
@@ -1786,25 +1940,25 @@ function canonicalizePathForStateKey(targetPath, platform = process.platform) {
         canonical = resolved;
         break;
       }
-      const parent = path5.dirname(cur);
+      const parent = path6.dirname(cur);
       if (parent === cur) {
         canonical = resolved;
         break;
       }
-      tail.push(path5.basename(cur));
+      tail.push(path6.basename(cur));
       cur = parent;
     }
   }
-  const normalized = path5.resolve(canonical);
+  const normalized = path6.resolve(canonical);
   return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
 function getUpdaterPaths(env = process.env, pluginDir) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const cacheDir = custom ? path5.resolve(custom) : path5.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
+  const cacheDir = custom ? path6.resolve(custom) : path6.join(getHomeDir2(env), ".gemini", "cache", "agy-fast");
   let stateDir = cacheDir;
   if (!custom && pluginDir && pluginDir.trim()) {
-    const defaultGlobalPluginDir = path5.join(
-      getHomeDir(env),
+    const defaultGlobalPluginDir = path6.join(
+      getHomeDir2(env),
       ".gemini",
       "config",
       "plugins",
@@ -1814,14 +1968,14 @@ function getUpdaterPaths(env = process.env, pluginDir) {
     const canonDefault = canonicalizePathForStateKey(defaultGlobalPluginDir);
     if (canonPlugin !== canonDefault) {
       const installKey = crypto.createHash("sha256").update(canonPlugin).digest("hex").slice(0, 16);
-      stateDir = path5.join(cacheDir, "installs", installKey);
+      stateDir = path6.join(cacheDir, "installs", installKey);
     }
   }
   return {
     cacheDir,
-    stateFile: path5.join(stateDir, "update-state.json"),
-    configFile: path5.join(cacheDir, "config.json"),
-    lockFile: path5.join(stateDir, "update.lock")
+    stateFile: path6.join(stateDir, "update-state.json"),
+    configFile: path6.join(cacheDir, "config.json"),
+    lockFile: path6.join(stateDir, "update.lock")
   };
 }
 function parseSemver(raw) {
@@ -1865,7 +2019,7 @@ function parseUpdateChannel(raw) {
 }
 async function readJsonFile(filePath) {
   try {
-    const raw = await fs3.readFile(filePath, "utf8");
+    const raw = await fs4.readFile(filePath, "utf8");
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed;
@@ -1876,17 +2030,17 @@ async function readJsonFile(filePath) {
 }
 var tmpWriteSeq = 0;
 async function writeJsonAtomically(filePath, data) {
-  await fs3.mkdir(path5.dirname(filePath), { recursive: true });
+  await fs4.mkdir(path6.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
-  await fs3.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
+  await fs4.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
 `, "utf8");
   try {
-    await fs3.rename(tmpPath, filePath);
+    await fs4.rename(tmpPath, filePath);
   } catch {
     try {
-      await fs3.copyFile(tmpPath, filePath);
+      await fs4.copyFile(tmpPath, filePath);
     } finally {
-      await fs3.rm(tmpPath, { force: true }).catch(() => {
+      await fs4.rm(tmpPath, { force: true }).catch(() => {
       });
     }
   }
@@ -1938,7 +2092,7 @@ async function resolveUpdaterSettings(env = process.env) {
 }
 async function readInstalledVersion(pluginDir) {
   const manifest = await readJsonFile(
-    path5.join(pluginDir, "plugin.json")
+    path6.join(pluginDir, "plugin.json")
   );
   if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
     return manifest.version.trim();
@@ -1965,7 +2119,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
     );
     return `[agy-fast] Auto-updated v${state.lastAppliedFrom} -> v${currentVersion} (rules/hooks active now; reload Desktop/IDE window if MCP was already running).`;
   }
-  const installerPath = path5.join(pluginDir, "scripts", "install.mjs");
+  const installerPath = path6.join(pluginDir, "scripts", "install.mjs");
   const isManualInstall = state.availableInstallKind === "symlink" || state.availableInstallKind === "dev-source" || state.availableInstallKind === "git-dirty";
   if (state.availableVersion && compareSemver(state.availableVersion, currentVersion) > 0) {
     if (state.skippedVersion === state.availableVersion || state.notifiedAvailableVersion === state.availableVersion) {
@@ -2004,7 +2158,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
   return null;
 }
 function spawnBackgroundUpdateCheck(pluginDir, env = process.env) {
-  const updaterPath = path5.join(pluginDir, "dist", "updater.mjs");
+  const updaterPath = path6.join(pluginDir, "dist", "updater.mjs");
   try {
     const child = spawn2(
       process.execPath,
@@ -2126,8 +2280,8 @@ async function main() {
       writeAndExit("{}\n");
       return;
     }
-    const pluginDir = path6.resolve(
-      path6.dirname(fileURLToPath(import.meta.url)),
+    const pluginDir = path7.resolve(
+      path7.dirname(fileURLToPath(import.meta.url)),
       ".."
     );
     const workspaceDir = await resolveSessionWorkspaceDir(
@@ -2162,8 +2316,8 @@ async function main() {
           process.env
         );
         if (shouldTriggerBackgroundCheck(state, Date.now(), settings.checkIntervalMs)) {
-          const updaterPath = path6.join(pluginDir, "dist", "updater.mjs");
-          const hasUpdater = await fs4.access(updaterPath).then(() => true).catch(() => false);
+          const updaterPath = path7.join(pluginDir, "dist", "updater.mjs");
+          const hasUpdater = await fs5.access(updaterPath).then(() => true).catch(() => false);
           if (hasUpdater) {
             await writeUpdateState(
               {
@@ -2192,7 +2346,21 @@ async function main() {
       compatNotice = formatSessionStartCompatNotice(hostCompat);
     } catch {
     }
-    const trailingNotices = [compatNotice, updateNotice].filter(
+    let feedbackDigest = null;
+    try {
+      const feedbackRepoDir = resolveFeedbackRepoDir({
+        env: process.env,
+        pluginRoot: pluginDir
+      });
+      if (feedbackRepoDir) {
+        feedbackDigest = await formatSessionStartFeedbackDigest(
+          feedbackRepoDir,
+          workspaceDir
+        );
+      }
+    } catch {
+    }
+    const trailingNotices = [compatNotice, updateNotice, feedbackDigest].filter(
       (n) => Boolean(n)
     );
     let messageText = snapshot;

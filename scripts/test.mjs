@@ -86,6 +86,7 @@ try {
   testEnv.HOME = testHome;
   testEnv.USERPROFILE = testHome;
   testEnv.GIT_CONFIG_NOSYSTEM = "1";
+  testEnv.AGY_FAST_FEEDBACK = "off";
   if (process.platform === "win32") {
     const drive = path.parse(testHome).root.replace(/[\\/]+$/, "");
     testEnv.HOMEDRIVE = drive;

@@ -8,6 +8,10 @@ import {
   resolveHostCompat,
 } from "./utils/host-compat.js";
 import { buildWorkspaceSnapshot } from "./utils/snapshot.js";
+import {
+  formatSessionStartFeedbackDigest,
+  resolveFeedbackRepoDir,
+} from "./utils/feedback-store.js";
 import { resolveSessionWorkspaceDir } from "./utils/session-workspace.js";
 import {
   consumeSnapshotUpdateNotice,
@@ -245,7 +249,23 @@ async function main(): Promise<void> {
       // Never block SessionStart on host-compat inspection
     }
 
-    const trailingNotices = [compatNotice, updateNotice].filter(
+    let feedbackDigest: string | null = null;
+    try {
+      const feedbackRepoDir = resolveFeedbackRepoDir({
+        env: process.env,
+        pluginRoot: pluginDir,
+      });
+      if (feedbackRepoDir) {
+        feedbackDigest = await formatSessionStartFeedbackDigest(
+          feedbackRepoDir,
+          workspaceDir,
+        );
+      }
+    } catch {
+      // Never block SessionStart on feedback digest inspection
+    }
+
+    const trailingNotices = [compatNotice, updateNotice, feedbackDigest].filter(
       (n): n is string => Boolean(n),
     );
     let messageText = snapshot;

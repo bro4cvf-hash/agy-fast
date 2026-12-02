@@ -20,6 +20,11 @@ const entrypoints = [
     banner: "// agy-fast SessionStart Hook (bundled zero-dependency ESM)\n",
   },
   {
+    in: path.join(rootDir, "src", "session-stop.ts"),
+    out: path.join(distDir, "session-stop.mjs"),
+    banner: "// agy-fast Stop Hook (bundled zero-dependency ESM)\n",
+  },
+  {
     in: path.join(rootDir, "src", "benchmark.ts"),
     out: path.join(distDir, "benchmark.mjs"),
     banner: "#!/usr/bin/env node\n// agy-fast Offline Transcript Benchmark CLI\n",

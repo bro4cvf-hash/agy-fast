@@ -33,6 +33,7 @@ const RUNTIME_FILES = [
   "assets/logo.svg",
   "dist/mcp-server.mjs",
   "dist/session-start.mjs",
+  "dist/session-stop.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -1745,6 +1746,14 @@ async function runInstall(opts) {
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     await writeUpdaterConfigFile(patch);
+  }
+
+  // Record source checkout path for local evolution feedback when installing from dev source
+  if (
+    process.env.AGY_FAST_FEEDBACK?.trim().toLowerCase() !== "off" &&
+    (await pathExists(path.join(REPO_ROOT, "src", "mcp-server-core.ts")))
+  ) {
+    await writeUpdaterConfigFile({ feedbackRepoDir: REPO_ROOT });
   }
 
   const { ok } = await runDoctor(resolvedDst, opts.quiet, { checkIsolated: syncIsolated });

@@ -25,6 +25,7 @@ function buildCleanServerEnv(
   delete env.PLUGIN_ROOT;
   delete env.AGY_PLUGIN_ROOT;
   delete env.NODE_USE_ENV_PROXY;
+  env.AGY_FAST_FEEDBACK = "off";
   for (const [k, v] of Object.entries(extraEnv)) {
     if (v === undefined) delete env[k];
     else env[k] = v;
@@ -1473,7 +1474,14 @@ describe("MCP Stdio Server end-to-end", () => {
 
     // Crucial regression guard: stripping JSON Schema 'pattern' keyword must NEVER
     // remove the tool property literally named 'pattern' in batch_search.queries.
+    const batchSearchStd = standardTools.find((t) => t.name === "batch_search")!;
     const batchSearchMin = minimalCliTools.find((t) => t.name === "batch_search")!;
+    const stdQueryItemProps = (
+      (
+        (batchSearchStd.inputSchema.properties as Record<string, unknown>)
+          .queries as Record<string, unknown>
+      ).items as Record<string, unknown>
+    ).properties as Record<string, unknown>;
     const queryItemProps = (
       (
         (batchSearchMin.inputSchema.properties as Record<string, unknown>)
@@ -1481,6 +1489,27 @@ describe("MCP Stdio Server end-to-end", () => {
       ).items as Record<string, unknown>
     ).properties as Record<string, unknown>;
     assert.deepEqual(queryItemProps.pattern, { type: "string" });
+    assert.deepEqual(stdQueryItemProps.maxDepth, {
+      type: "integer",
+      minimum: 1,
+      maximum: 32,
+    });
+    assert.deepEqual(queryItemProps.maxDepth, { type: "integer" });
+    assert.deepEqual(stdQueryItemProps.noIgnore, { type: "boolean" });
+    assert.deepEqual(queryItemProps.noIgnore, { type: "boolean" });
+    assert.match(batchSearchStd.description, /never parallel batch_search/i);
+
+    const runChecksStd = standardTools.find((t) => t.name === "run_checks")!;
+    const runChecksProps = runChecksStd.inputSchema.properties as Record<string, unknown>;
+    const runChecksCmdItemProps = (
+      (runChecksProps.commands as Record<string, unknown>).items as Record<string, unknown>
+    ).properties as Record<string, unknown>;
+    const expectedShellSchema = {
+      type: "string",
+      enum: ["auto", "powershell", "pwsh", "cmd"],
+    };
+    assert.deepEqual(runChecksProps.shell, expectedShellSchema);
+    assert.deepEqual(runChecksCmdItemProps.shell, expectedShellSchema);
 
     // Runtime validation remains intact even when minItems/minimum are stripped from schema
     const runtimeCheck = await sendMessagesToServer(
@@ -1736,5 +1765,16 @@ describe("MCP Stdio Server end-to-end", () => {
     } finally {
       await fs.rm(fakeHome, { recursive: true, force: true });
     }
+  });
+
+  it("buildCleanServerEnv defaults AGY_FAST_FEEDBACK to off and allows extraEnv override", () => {
+    const defaultEnv = buildCleanServerEnv();
+    assert.equal(defaultEnv.AGY_FAST_FEEDBACK, "off");
+
+    const optInEnv = buildCleanServerEnv({ AGY_FAST_FEEDBACK: "on" });
+    assert.equal(optInEnv.AGY_FAST_FEEDBACK, "on");
+
+    const unsetEnv = buildCleanServerEnv({ AGY_FAST_FEEDBACK: undefined });
+    assert.equal("AGY_FAST_FEEDBACK" in unsetEnv, false);
   });
 });

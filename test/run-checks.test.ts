@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -1155,6 +1156,149 @@ describe("run_checks", () => {
     } finally {
       if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
       else process.env.AGY_FAST_SPILL = prevSpill;
+    }
+  });
+
+  it("routes command-position .ps1 scripts to PowerShell while ignoring argument-position .ps1", () => {
+    const commandPositionPs1 = [
+      ".\\scripts\\visk-reload.ps1 input-state",
+      "./foo.ps1",
+      '"C:\\my scripts\\foo.ps1" arg',
+      '& ".\\foo.ps1"',
+      "echo hi; .\\foo.ps1",
+      "echo hi && ./bar.PS1",
+      "(./nested.ps1)",
+    ];
+    for (const cmd of commandPositionPs1) {
+      assert.equal(needsPowerShellOnWindows(cmd), true, `Expected true for: ${cmd}`);
+    }
+
+    const argumentPositionPs1 = [
+      "git status scripts/foo.ps1",
+      "rg bar foo.ps1",
+      "node check.js foo.js foo.ps1",
+      'echo "x; foo.ps1"',
+      "echo 'x; foo.ps1'",
+      "powershell -File .\\foo.ps1",
+      ".ps1",
+    ];
+    for (const cmd of argumentPositionPs1) {
+      assert.equal(needsPowerShellOnWindows(cmd), false, `Expected false for: ${cmd}`);
+    }
+
+    // Quoted .ps1 formatting with no trailing args, pipelines, semicolons, redirections
+    assert.equal(
+      formatPowerShellCommand('"C:\\my dir\\run.ps1"'),
+      '& "C:\\my dir\\run.ps1"',
+    );
+    assert.equal(
+      formatPowerShellCommand("'C:\\my dir\\run.ps1' | Out-Null"),
+      "& 'C:\\my dir\\run.ps1' | Out-Null",
+    );
+    assert.equal(
+      formatPowerShellCommand('"C:\\my dir\\run.ps1"; echo done'),
+      '& "C:\\my dir\\run.ps1"; echo done',
+    );
+    assert.equal(
+      formatPowerShellCommand('"C:\\my dir\\run.ps1" > out.txt'),
+      '& "C:\\my dir\\run.ps1" > out.txt',
+    );
+    assert.equal(
+      formatPowerShellCommand('"$Env:PATH".Split(\';\')'),
+      '"$Env:PATH".Split(\';\')',
+    );
+    assert.equal(
+      formatPowerShellCommand('"foo.ps1".Split(\'.\')'),
+      '"foo.ps1".Split(\'.\')',
+    );
+  });
+
+  it("validates shell preference and executes .ps1 scripts via runChecks", async () => {
+    const badTop = await runChecks({
+      shell: "bash" as unknown as "auto",
+      commands: [`${nodeBin} -e "console.log('ok')"`],
+    });
+    assert.equal(badTop.isError, true);
+    assert.match(badTop.text, /'shell' must be one of: auto, powershell, pwsh, cmd/);
+
+    const badTopType = await runChecks({
+      shell: 123 as unknown as "auto",
+      commands: [`${nodeBin} -e "console.log('ok')"`],
+    });
+    assert.equal(badTopType.isError, true);
+    assert.match(badTopType.text, /'shell' must be one of: auto, powershell, pwsh, cmd/);
+
+    const badPerCmd = await runChecks({
+      commands: [
+        {
+          name: "bad-shell",
+          command: `${nodeBin} -e "console.log('ok')"`,
+          shell: "zsh" as unknown as "auto",
+        },
+      ],
+    });
+    assert.equal(badPerCmd.isError, true);
+    assert.match(badPerCmd.text, /'commands\[0\]\.shell' must be one of: auto, powershell, pwsh, cmd/);
+
+    const validOverride = await runChecks({
+      shell: " AUTO " as unknown as "auto",
+      outputMode: "full",
+      commands: [
+        {
+          name: "cmd-override",
+          command: `${nodeBin} -e "console.log('shell-ok')"`,
+          shell: "cmd",
+        },
+      ],
+    });
+    assert.equal(validOverride.isError, false);
+    assert.match(validOverride.text, /Checks: 1\/1 passed/);
+    assert.match(validOverride.text, /shell-ok/);
+
+    if (process.platform === "win32") {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast ps1-"));
+      const scriptPath = path.join(tmpDir, "hello check.ps1");
+      try {
+        await fs.writeFile(
+          scriptPath,
+          'param([string]$Tag = "default")\r\nWrite-Output "PS1_OK:$Tag"\r\n',
+          "utf8",
+        );
+
+        const autoRes = await runChecks({
+          outputMode: "full",
+          commands: [
+            {
+              name: "ps1-auto-no-args",
+              command: `"${scriptPath}"`,
+            },
+            {
+              name: "ps1-auto-with-arg",
+              command: `"${scriptPath}" auto-arg`,
+            },
+          ],
+        });
+        assert.equal(autoRes.isError, false);
+        assert.match(autoRes.text, /Checks: 2\/2 passed/);
+        assert.match(autoRes.text, /PS1_OK:default/);
+        assert.match(autoRes.text, /PS1_OK:auto-arg/);
+
+        const explicitPsRes = await runChecks({
+          shell: "powershell",
+          outputMode: "full",
+          commands: [
+            {
+              name: "ps1-explicit-shell",
+              command: `& "${scriptPath}" explicit-arg`,
+            },
+          ],
+        });
+        assert.equal(explicitPsRes.isError, false);
+        assert.match(explicitPsRes.text, /Checks: 1\/1 passed/);
+        assert.match(explicitPsRes.text, /PS1_OK:explicit-arg/);
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      }
     }
   });
 });

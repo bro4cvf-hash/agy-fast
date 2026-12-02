@@ -4,3 +4,5 @@ node_modules/
 coverage/
 .tmp/
 rules/*.local.md
+.agy-fast/
+feedback.md

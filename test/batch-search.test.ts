@@ -1703,4 +1703,273 @@ describe("batch_search", () => {
       await fs.rm(tipDir, { recursive: true, force: true });
     }
   });
+
+  it("supports 1-based maxDepth across glob, text (rg and Node fallback), and fuzzy queries", async () => {
+    const depthDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-maxdepth-"));
+    try {
+      await fs.mkdir(path.join(depthDir, "sub", "deep"), { recursive: true });
+      await fs.writeFile(path.join(depthDir, "top.ts"), "DEPTH_TOKEN_MATCH\n", "utf8");
+      await fs.writeFile(path.join(depthDir, "top.jar"), "jar-top", "utf8");
+      await fs.writeFile(path.join(depthDir, "sub", "mid.ts"), "DEPTH_TOKEN_MATCH\n", "utf8");
+      await fs.writeFile(path.join(depthDir, "sub", "mid.jar"), "jar-mid", "utf8");
+      await fs.writeFile(path.join(depthDir, "sub", "deep", "bottom.ts"), "DEPTH_TOKEN_MATCH\n", "utf8");
+      await fs.writeFile(path.join(depthDir, "sub", "deep", "bottom.jar"), "jar-bottom", "utf8");
+
+      // 1. glob "*" and "*.jar" with maxDepth: 1 -> top-level only
+      const globDepth1 = await runBatchSearch({
+        cwd: depthDir,
+        queries: [
+          { type: "glob", pattern: "*", maxDepth: 1 },
+          { type: "glob", pattern: "*.jar", maxDepth: 1 },
+        ],
+      });
+      assert.equal(globDepth1.isError, false);
+      const [g1All, g1Jar] = globDepth1.text.split("\n\n");
+      assert.deepEqual(g1All!.split("\n").slice(1), ["top.jar", "top.ts"]);
+      assert.deepEqual(g1Jar!.split("\n").slice(1), ["top.jar"]);
+
+      // 2. glob "*" with maxDepth: 2 -> top-level and sub/, excluding sub/deep/
+      const globDepth2 = await runBatchSearch({
+        cwd: depthDir,
+        queries: [{ type: "glob", pattern: "*", maxDepth: 2 }],
+      });
+      assert.equal(globDepth2.isError, false);
+      assert.deepEqual(globDepth2.text.split("\n").slice(1), [
+        "sub/mid.jar",
+        "sub/mid.ts",
+        "top.jar",
+        "top.ts",
+      ]);
+
+      // 3. text query with maxDepth: 1 in both rg and Node fallback -> top-level only
+      for (const forceNodeFallback of [false, true]) {
+        const textDepth1 = await runBatchSearch(
+          {
+            cwd: depthDir,
+            queries: [{ type: "text", pattern: "DEPTH_TOKEN_MATCH", maxDepth: 1 }],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(textDepth1.isError, false);
+        assert.match(textDepth1.text, /top\.ts/);
+        assert.doesNotMatch(textDepth1.text, /mid\.ts/);
+        assert.doesNotMatch(textDepth1.text, /bottom\.ts/);
+      }
+
+      // 4. fuzzy query with maxDepth: 1 -> top-level only
+      const fuzzyDepth1 = await runBatchSearch({
+        cwd: depthDir,
+        queries: [{ type: "fuzzy", pattern: "ts", maxDepth: 1 }],
+      });
+      assert.equal(fuzzyDepth1.isError, false);
+      assert.deepEqual(fuzzyDepth1.text.split("\n").slice(1), ["top.ts"]);
+
+      // 5. invalid maxDepth values return validation error
+      const invalidRes = await runBatchSearch({
+        cwd: depthDir,
+        queries: [
+          { type: "glob", pattern: "*", maxDepth: 0 },
+          { type: "glob", pattern: "*", maxDepth: 1.5 },
+          { type: "glob", pattern: "*", maxDepth: "1" as unknown as number },
+        ],
+      });
+      assert.equal(invalidRes.isError, false);
+      for (const section of invalidRes.text.split("\n\n")) {
+        assert.match(section, /ERROR: 'maxDepth' must be an integer >= 1/);
+      }
+    } finally {
+      await fs.rm(depthDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports noIgnore across text (rg and Node fallback), glob, fuzzy, and explicit gitignored file targets", async () => {
+    const noIgnoreDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-noignore-"));
+    try {
+      execFileSync("git", ["init", "-q"], { cwd: noIgnoreDir });
+      await fs.writeFile(path.join(noIgnoreDir, ".gitignore"), "run/\nbuild/\n", "utf8");
+      await fs.mkdir(path.join(noIgnoreDir, "run", "logs"), { recursive: true });
+      await fs.mkdir(path.join(noIgnoreDir, "build", "host-classes"), { recursive: true });
+      await fs.writeFile(
+        path.join(noIgnoreDir, "run", "logs", "latest.log"),
+        "INFO starting\nERROR RUN_LOG_NEEDLE failed\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(noIgnoreDir, "build", "host-classes", "client.mixins.json"),
+        '{"mixins": ["BUILD_MIXIN_NEEDLE"]}\n',
+        "utf8",
+      );
+
+      for (const forceNodeFallback of [false, true]) {
+        const defaultRes = await runBatchSearch(
+          {
+            cwd: noIgnoreDir,
+            queries: [
+              { type: "text", pattern: "BUILD_MIXIN_NEEDLE" },
+              { type: "text", pattern: "RUN_LOG_NEEDLE" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(defaultRes.isError, false);
+        const [defBuild, defRun] = defaultRes.text.split("\n\n");
+        assert.match(defBuild!, /\(no matches\)/);
+        if (!forceNodeFallback) {
+          assert.match(defRun!, /\(no matches\)/);
+        }
+
+        const noIgnoreRes = await runBatchSearch(
+          {
+            cwd: noIgnoreDir,
+            queries: [
+              { type: "text", pattern: "BUILD_MIXIN_NEEDLE", noIgnore: true },
+              { type: "text", pattern: "RUN_LOG_NEEDLE", noIgnore: true },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(noIgnoreRes.isError, false);
+        const [niBuild, niRun] = noIgnoreRes.text.split("\n\n");
+        assert.match(niBuild!, /build\/host-classes\/client\.mixins\.json/);
+        assert.match(niBuild!, /BUILD_MIXIN_NEEDLE/);
+        assert.match(niRun!, /run\/logs\/latest\.log/);
+        assert.match(niRun!, /RUN_LOG_NEEDLE/);
+
+        // Explicit single-file target finds gitignored file even without noIgnore: true
+        const explicitFileRes = await runBatchSearch(
+          {
+            cwd: noIgnoreDir,
+            queries: [
+              { type: "text", pattern: "RUN_LOG_NEEDLE", path: "run/logs/latest.log" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(explicitFileRes.isError, false);
+        assert.match(explicitFileRes.text, /run\/logs\/latest\.log/);
+        assert.match(explicitFileRes.text, /2: ERROR RUN_LOG_NEEDLE failed/);
+      }
+
+      // glob and fuzzy skip build/ by default, but find build/host-classes/client.mixins.json with noIgnore: true
+      const pathRes = await runBatchSearch({
+        cwd: noIgnoreDir,
+        queries: [
+          { type: "glob", pattern: "**/*.json" },
+          { type: "glob", pattern: "**/*.json", noIgnore: true },
+          { type: "fuzzy", pattern: "client.mixins" },
+          { type: "fuzzy", pattern: "client.mixins", noIgnore: true },
+        ],
+      });
+      assert.equal(pathRes.isError, false);
+      const [globDef, globNoIgnore, fuzzyDef, fuzzyNoIgnore] = pathRes.text.split("\n\n");
+      assert.doesNotMatch(globDef!, /client\.mixins\.json/);
+      assert.match(globNoIgnore!, /build\/host-classes\/client\.mixins\.json/);
+      assert.doesNotMatch(fuzzyDef!, /client\.mixins\.json/);
+      assert.match(fuzzyNoIgnore!, /build\/host-classes\/client\.mixins\.json/);
+
+      // Non-boolean noIgnore produces validation error
+      const invalidRes = await runBatchSearch({
+        cwd: noIgnoreDir,
+        queries: [
+          { type: "text", pattern: "RUN_LOG_NEEDLE", noIgnore: "true" as unknown as boolean },
+          { type: "glob", pattern: "**/*.json", noIgnore: 1 as unknown as boolean },
+        ],
+      });
+      assert.equal(invalidRes.isError, false);
+      for (const section of invalidRes.text.split("\n\n")) {
+        assert.match(section, /ERROR: 'noIgnore' must be a boolean\./);
+        assert.match(section, /Example: \{"queries":/);
+      }
+    } finally {
+      await fs.rm(noIgnoreDir, { recursive: true, force: true });
+    }
+  });
+
+  it("scales default maxResults down for larger batches while honoring explicit maxResults", async () => {
+    const scaleDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-batch-scale-"));
+    try {
+      for (let q = 1; q <= 5; q++) {
+        const lines =
+          Array.from({ length: 30 }, (_, i) => `export const SCALE_Q${q}_ITEM_${i} = ${i};`).join("\n") +
+          "\n";
+        await fs.writeFile(path.join(scaleDir, `q${q}.ts`), lines, "utf8");
+      }
+
+      for (const forceNodeFallback of [false, true]) {
+        const res = await runBatchSearch(
+          {
+            cwd: scaleDir,
+            maxChars: 20_000,
+            queries: [
+              { type: "text", pattern: "SCALE_Q1_ITEM_" },
+              { type: "text", pattern: "SCALE_Q2_ITEM_" },
+              { type: "text", pattern: "SCALE_Q3_ITEM_" },
+              { type: "text", pattern: "SCALE_Q4_ITEM_" },
+              { type: "text", pattern: "SCALE_Q5_ITEM_", maxResults: 25 },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(res.isError, false);
+        const sections = res.text.split("\n\n");
+        assert.equal(sections.length, 5);
+        for (let i = 0; i < 4; i++) {
+          assert.match(sections[i]!, /\.\.\. \[truncated at 12 matches\]/);
+        }
+        assert.match(sections[4]!, /\.\.\. \[truncated at 25 matches\]/);
+      }
+    } finally {
+      await fs.rm(scaleDir, { recursive: true, force: true });
+    }
+  });
+
+  it("scales 2-query default maxResults to 25 for content (rg and Node) and 50 for glob while honoring explicit maxResults", async () => {
+    const scale2Dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-batch-scale2-"));
+    try {
+      for (let q = 1; q <= 2; q++) {
+        const lines =
+          Array.from({ length: 40 }, (_, i) => `export const SCALE2_Q${q}_ITEM_${i} = ${i};`).join("\n") +
+          "\n";
+        await fs.writeFile(path.join(scale2Dir, `c${q}.ts`), lines, "utf8");
+      }
+      for (let i = 0; i < 65; i++) {
+        await fs.writeFile(path.join(scale2Dir, `g_${String(i).padStart(2, "0")}.txt`), "x\n", "utf8");
+      }
+
+      for (const forceNodeFallback of [false, true]) {
+        const contentRes = await runBatchSearch(
+          {
+            cwd: scale2Dir,
+            maxChars: 20_000,
+            queries: [
+              { type: "text", pattern: "SCALE2_Q1_ITEM_" },
+              { type: "text", pattern: "SCALE2_Q2_ITEM_", maxResults: 35 },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(contentRes.isError, false);
+        const sections = contentRes.text.split("\n\n");
+        assert.equal(sections.length, 2);
+        assert.match(sections[0]!, /\.\.\. \[truncated at 25 matches\]/);
+        assert.match(sections[1]!, /\.\.\. \[truncated at 35 matches\]/);
+      }
+
+      const globRes = await runBatchSearch({
+        cwd: scale2Dir,
+        maxChars: 20_000,
+        queries: [
+          { type: "glob", pattern: "g_*.txt" },
+          { type: "glob", pattern: "g_*.txt", maxResults: 60 },
+        ],
+      });
+      assert.equal(globRes.isError, false);
+      const globSections = globRes.text.split("\n\n");
+      assert.equal(globSections.length, 2);
+      assert.match(globSections[0]!, /\.\.\. \[truncated at 50 of 65 files/);
+      assert.match(globSections[1]!, /\.\.\. \[truncated at 60 of 65 files/);
+    } finally {
+      await fs.rm(scale2Dir, { recursive: true, force: true });
+    }
+  });
 });
