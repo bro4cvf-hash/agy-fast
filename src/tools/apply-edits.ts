@@ -236,6 +236,24 @@ function formatNearbyLines(
   return `\n  Nearby lines (${from}-${to})${tabLegend}:\n${snippet.join("\n")}${extra}`;
 }
 
+function describeHorizontalWs(ws: string): string {
+  if (ws.length === 0) return "none";
+  if (/^ +$/.test(ws)) return `${ws.length} space${ws.length === 1 ? "" : "s"}`;
+  if (/^\t+$/.test(ws)) return `${ws.length} tab${ws.length === 1 ? "" : "s"}`;
+  let spaces = 0;
+  let tabs = 0;
+  for (let i = 0; i < ws.length; i++) {
+    if (ws[i] === " ") spaces++;
+    else if (ws[i] === "\t") tabs++;
+  }
+  return `${spaces} space(s) + ${tabs} tab(s)`;
+}
+
+function formatMismatchPreview(lineText: string): string {
+  const trimmed = lineText.trim();
+  return trimmed.length > 80 ? `${sliceSafeChars(trimmed, 77)}...` : trimmed;
+}
+
 export function detectWhitespaceMismatchHint(
   fileLines: readonly string[],
   normTarget: string,
@@ -318,7 +336,7 @@ export function detectWhitespaceMismatchHint(
     effectiveTargetLines: readonly string[],
     trimmedTarget: readonly string[],
     isArrowPass: boolean,
-  ): string[] => {
+  ): { reasons: string[]; trailingDiffDetails: string[]; extraTrailingDiffs: number } => {
     let literalTabMarkerInTabFile = false;
     let literalTabMarkerInSpaceFile = false;
     let literalTabMarkerOther = false;
@@ -327,6 +345,19 @@ export function detectWhitespaceMismatchHint(
     let mixedTabSpace = false;
     let indentWidthDiff = false;
     let trailingWhitespaceDiff = false;
+    const trailingDiffDetails: string[] = [];
+    let extraTrailingDiffs = 0;
+
+    const recordTrailingDiff = (lineNum: number, fTrail: string, tTrail: string): void => {
+      trailingWhitespaceDiff = true;
+      if (trailingDiffDetails.length < 3) {
+        trailingDiffDetails.push(
+          `L${lineNum} (file: ${describeHorizontalWs(fTrail)}, target: ${describeHorizontalWs(tTrail)})`,
+        );
+      } else {
+        extraTrailingDiffs++;
+      }
+    };
 
     for (let k = 0; k < m; k++) {
       const fLine = fileLines[startIdx + k]!;
@@ -347,7 +378,7 @@ export function detectWhitespaceMismatchHint(
           }
         }
         if (fLine !== effLine) {
-          trailingWhitespaceDiff = true;
+          recordTrailingDiff(startIdx + k + 1, fLine, effLine);
         }
         continue;
       }
@@ -389,7 +420,7 @@ export function detectWhitespaceMismatchHint(
         }
       }
       if (fTrail !== tTrail) {
-        trailingWhitespaceDiff = true;
+        recordTrailingDiff(startIdx + k + 1, fTrail, tTrail);
       }
     }
 
@@ -419,7 +450,7 @@ export function detectWhitespaceMismatchHint(
     if (trailingWhitespaceDiff) {
       reasons.push("trailing horizontal whitespace mismatch");
     }
-    return reasons;
+    return { reasons, trailingDiffDetails, extraTrailingDiffs };
   };
 
   const scanPass = (
@@ -432,7 +463,12 @@ export function detectWhitespaceMismatchHint(
     const anchor = pickAnchor(trimmedTarget);
     const lastStart = scanEnd - m + 1;
 
-    let firstMatch: { startIdx: number; reasons: string[] } | null = null;
+    let firstMatch: {
+      startIdx: number;
+      reasons: string[];
+      trailingDiffDetails: string[];
+      extraTrailingDiffs: number;
+    } | null = null;
     let extraMatches = 0;
     let cappedExtra = false;
 
@@ -466,9 +502,14 @@ export function detectWhitespaceMismatchHint(
       if (!matched) continue;
 
       if (!firstMatch) {
-        const reasons = classifyMismatch(i, effectiveTargetLines, trimmedTarget, isArrowPass);
-        if (reasons.length === 0) continue;
-        firstMatch = { startIdx: i, reasons };
+        const classified = classifyMismatch(i, effectiveTargetLines, trimmedTarget, isArrowPass);
+        if (classified.reasons.length === 0) continue;
+        firstMatch = {
+          startIdx: i,
+          reasons: classified.reasons,
+          trailingDiffDetails: classified.trailingDiffDetails,
+          extraTrailingDiffs: classified.extraTrailingDiffs,
+        };
       } else {
         let differs = false;
         for (let k = 0; k < m; k++) {
@@ -494,7 +535,11 @@ export function detectWhitespaceMismatchHint(
     const moreSuffix =
       extraMatches > 0 ? ` (+${extraMatches}${cappedExtra ? "+" : ""} more)` : "";
     const scopePrefix = outsideRangeLabel ? " outside range" : "";
-    return ` Whitespace mismatch${scopePrefix} at ${loc}${moreSuffix}: ${firstMatch.reasons.join("; ")}.`;
+    const trailingSuffix =
+      firstMatch.trailingDiffDetails.length > 0
+        ? ` Trailing whitespace differs on ${firstMatch.trailingDiffDetails.join(", ")}${firstMatch.extraTrailingDiffs > 0 ? ` (+${firstMatch.extraTrailingDiffs} more)` : ""}.`
+        : "";
+    return ` Whitespace mismatch${scopePrefix} at ${loc}${moreSuffix}: ${firstMatch.reasons.join("; ")}.${trailingSuffix}`;
   };
 
   const rawTrimmedTarget = rawTargetLines.map((l) => l.trim());
@@ -529,37 +574,55 @@ function extractLineTokens(trimmedLine: string): string[] {
     .filter((s) => s.length >= 2);
 }
 
+interface ClosestRegionMatch {
+  bestStart: number;
+  score: number;
+  firstMismatchNote: string;
+  snippet: string;
+}
+
 /**
  * Locate the closest matching region in the file (optionally bounded to a
  * 1-based line window) so the caller can fix a mismatched hunk immediately
  * without dumping an 80-line range or doing an extra read_file round-trip.
  */
-function findClosestRegionSnippet(
+function findClosestRegionMatch(
   fileLines: readonly string[],
   normTarget: string,
   rangeStartLine?: number,
   rangeEndLine?: number,
   preTrimmedFileLines?: readonly string[],
-): string {
-  if (fileLines.length === 0) return "";
+  outsideRangeLabel = false,
+): ClosestRegionMatch | null {
+  if (fileLines.length === 0) return null;
 
   const scanStart = Math.max(0, (rangeStartLine ?? 1) - 1);
   const scanEnd = Math.min(
     fileLines.length - 1,
     (rangeEndLine ?? fileLines.length) - 1,
   );
-  if (scanStart > scanEnd) return "";
+  if (scanStart > scanEnd) return null;
   const scanLen = scanEnd - scanStart + 1;
-  if (scanLen > MAX_WS_SCAN_LINES) return "";
+  if (scanLen > MAX_WS_SCAN_LINES) return null;
 
   const normalizeArrows =
     hasLeadingTabDisplayMarker(normTarget) &&
     fileHasLeadingTabSample(fileLines, scanStart, scanEnd);
-  const targetLines = normTarget
-    .split("\n")
-    .map((l) => (normalizeArrows ? stripLeadingTabDisplayMarkers(l) : l).trim())
-    .filter((l) => l.length > 0);
-  if (targetLines.length === 0) return "";
+  const rawTargetLines = normTarget.split("\n");
+  if (normTarget.endsWith("\n") && rawTargetLines.length > 1) {
+    rawTargetLines.pop();
+  }
+  const effectiveRawTargetLines = normalizeArrows
+    ? rawTargetLines.map(stripLeadingTabDisplayMarkers)
+    : rawTargetLines;
+  const trimmedRawTargetLines = effectiveRawTargetLines.map((l) => l.trim());
+  const nonEmptyIndices: number[] = [];
+  for (let k = 0; k < trimmedRawTargetLines.length; k++) {
+    if (trimmedRawTargetLines[k]!.length > 0) {
+      nonEmptyIndices.push(k);
+    }
+  }
+  if (nonEmptyIndices.length === 0) return null;
 
   interface HunkAnchor {
     text: string;
@@ -567,31 +630,34 @@ function findClosestRegionSnippet(
     tokens: Set<string>;
   }
 
-  let firstAnchorIdx = 0;
-  for (let idx = 0; idx < targetLines.length; idx++) {
-    if (targetLines[idx]!.length >= 6) {
+  let firstAnchorIdx = nonEmptyIndices[0]!;
+  for (const idx of nonEmptyIndices) {
+    if (trimmedRawTargetLines[idx]!.length >= 6) {
       firstAnchorIdx = idx;
       break;
     }
   }
-  let longestAnchorIdx = 0;
-  for (let idx = 1; idx < targetLines.length; idx++) {
-    if (targetLines[idx]!.length > targetLines[longestAnchorIdx]!.length) {
+  let longestAnchorIdx = nonEmptyIndices[0]!;
+  for (let i = 1; i < nonEmptyIndices.length; i++) {
+    const idx = nonEmptyIndices[i]!;
+    if (trimmedRawTargetLines[idx]!.length > trimmedRawTargetLines[longestAnchorIdx]!.length) {
       longestAnchorIdx = idx;
     }
   }
-  const lastAnchorIdx = targetLines.length - 1;
+  const lastAnchorIdx = nonEmptyIndices[nonEmptyIndices.length - 1]!;
 
   const anchorIndices = new Set<number>([firstAnchorIdx, longestAnchorIdx]);
-  if (targetLines[lastAnchorIdx]!.length >= 8) {
+  if (trimmedRawTargetLines[lastAnchorIdx]!.length >= 8) {
     anchorIndices.add(lastAnchorIdx);
   }
   const anchors: HunkAnchor[] = [...anchorIndices].map((idx) => ({
-    text: targetLines[idx]!,
+    text: trimmedRawTargetLines[idx]!,
     idx,
-    tokens: new Set(extractLineTokens(targetLines[idx]!)),
+    tokens: new Set(extractLineTokens(trimmedRawTargetLines[idx]!)),
   }));
-  const targetTokenSets = targetLines.map((tl) => new Set(extractLineTokens(tl)));
+  const targetTokenSets = trimmedRawTargetLines.map((tl) =>
+    tl.length > 0 ? new Set(extractLineTokens(tl)) : new Set<string>(),
+  );
 
   const hasValidPreTrimmed =
     preTrimmedFileLines !== undefined && preTrimmedFileLines.length === fileLines.length;
@@ -623,16 +689,15 @@ function findClosestRegionSnippet(
   let bestStart = -1;
   let bestScore = 0;
 
-  const scoreIndices: number[] = [];
-  const windowLen = Math.min(targetLines.length, 10);
-  for (let k = 0; k < windowLen; k++) {
-    scoreIndices.push(k);
+  const scoreIndicesSet = new Set<number>();
+  const windowCount = Math.min(nonEmptyIndices.length, 10);
+  for (let k = 0; k < windowCount; k++) {
+    scoreIndicesSet.add(nonEmptyIndices[k]!);
   }
   for (const idx of anchorIndices) {
-    if (idx >= windowLen) {
-      scoreIndices.push(idx);
-    }
+    scoreIndicesSet.add(idx);
   }
+  const scoreIndices = [...scoreIndicesSet];
 
   const scoreCandidateStart = (candStart: number): number => {
     let total = 0;
@@ -640,7 +705,7 @@ function findClosestRegionSnippet(
       const fIdx = candStart + k;
       if (fIdx > scanEnd || fIdx >= fileLines.length) continue;
       const fLine = getTrimmed(fIdx);
-      const tLine = targetLines[k]!;
+      const tLine = trimmedRawTargetLines[k]!;
       if (!fLine || !tLine) continue;
       const tTokens = targetTokenSets[k]!;
       const isHighEntropy = tLine.length >= 12 && tTokens.size >= 2;
@@ -714,19 +779,83 @@ function findClosestRegionSnippet(
     }
   }
 
-  if (bestStart < 0 || bestScore < 2.5) return "";
+  if (bestStart < 0 || bestScore < 2.5) return null;
 
-  const span = Math.min(Math.max(targetLines.length, 4), 8);
-  const from = Math.max(1, bestStart + 1 - 2);
-  const to = Math.min(fileLines.length, Math.min(from + 13, bestStart + 1 + span + 2));
+  let firstMismatchNote = "";
+  let firstDiffFileLine: number | undefined;
+  if (rawTargetLines.length >= 2) {
+    let matchedLineCount = 0;
+    let firstDiffK = -1;
+    for (let k = 0; k < rawTargetLines.length; k++) {
+      const fIdx = bestStart + k;
+      if (fIdx >= fileLines.length) {
+        if (firstDiffK === -1) firstDiffK = k;
+        break;
+      }
+      if (fileLines[fIdx] === effectiveRawTargetLines[k]) {
+        matchedLineCount++;
+      } else if (firstDiffK === -1) {
+        firstDiffK = k;
+      }
+    }
+    if (firstDiffK !== -1 && (matchedLineCount >= 1 || bestScore >= 6)) {
+      const fileLn = bestStart + firstDiffK + 1;
+      firstDiffFileLine = Math.min(fileLines.length, fileLn);
+      if (bestStart + firstDiffK >= fileLines.length) {
+        firstMismatchNote = `\n  First differing line at target line ${firstDiffK + 1} (past EOF after L${fileLines.length}).`;
+      } else {
+        const fLine = fileLines[bestStart + firstDiffK]!;
+        const tLine = effectiveRawTargetLines[firstDiffK]!;
+        const fTrim = fLine.trim();
+        const tTrim = tLine.trim();
+        if (fTrim === tTrim) {
+          const fLead = /^[\t ]*/.exec(fLine)![0];
+          const tLead = /^[\t ]*/.exec(tLine)![0];
+          const fTrail = /[\t ]*$/.exec(fLine)![0];
+          const tTrail = /[\t ]*$/.exec(tLine)![0];
+          if (fLead === tLead && fTrail !== tTrail) {
+            firstMismatchNote = `\n  First differing line at target line ${firstDiffK + 1} (file L${fileLn}): trailing horizontal whitespace differs (file: ${describeHorizontalWs(fTrail)}, target: ${describeHorizontalWs(tTrail)}).`;
+          } else {
+            firstMismatchNote = `\n  First differing line at target line ${firstDiffK + 1} (file L${fileLn}): whitespace/indentation differs (file indent: ${describeHorizontalWs(fLead)}, target indent: ${describeHorizontalWs(tLead)}).`;
+          }
+        } else if (tTrim.length === 0) {
+          firstMismatchNote = `\n  First differing line at target line ${firstDiffK + 1} (file L${fileLn}): target has blank line, file has "${formatMismatchPreview(fLine)}".`;
+        } else if (fTrim.length === 0) {
+          firstMismatchNote = `\n  First differing line at target line ${firstDiffK + 1} (file L${fileLn}): file has blank line, target has "${formatMismatchPreview(tLine)}".`;
+        } else {
+          firstMismatchNote = `\n  First differing line at target line ${firstDiffK + 1} (file L${fileLn}): target has "${formatMismatchPreview(tLine)}", file has "${formatMismatchPreview(fLine)}".`;
+        }
+      }
+    }
+  }
+
+  const span = Math.min(Math.max(rawTargetLines.length, 4), 8);
+  let from = Math.max(1, bestStart + 1 - 2);
+  let to = Math.min(fileLines.length, Math.min(from + 13, bestStart + 1 + span + 2));
+  let mismatchWindowNote = "";
+  if (firstDiffFileLine !== undefined && firstDiffFileLine > to) {
+    if (firstDiffFileLine <= from + 15) {
+      to = Math.min(fileLines.length, firstDiffFileLine + 2);
+    } else {
+      from = Math.max(1, firstDiffFileLine - 5);
+      to = Math.min(fileLines.length, firstDiffFileLine + 6);
+      mismatchWindowNote = ` around mismatch at L${firstDiffFileLine}`;
+    }
+  }
   const showLeadingTabs = regionHasLeadingTab(fileLines, from, to);
   const tabLegend = showLeadingTabs ? TAB_MARKER_LEGEND : "";
+  const scopeLabel = outsideRangeLabel ? " outside range" : "";
   const snippet: string[] = [];
   for (let ln = from; ln <= to; ln++) {
     const lineText = fileLines[ln - 1] ?? "";
     snippet.push(`    ${ln}: ${renderSnippetLine(lineText, showLeadingTabs)}`);
   }
-  return `\n  Closest match near line ${bestStart + 1} (lines ${from}-${to})${tabLegend}:\n${snippet.join("\n")}`;
+  return {
+    bestStart,
+    score: bestScore,
+    firstMismatchNote,
+    snippet: `\n  Closest match${scopeLabel} near line ${bestStart + 1}${mismatchWindowNote} (lines ${from}-${to})${tabLegend}:\n${snippet.join("\n")}`,
+  };
 }
 
 function hasOverlappingMatch(
@@ -738,6 +867,119 @@ function hasOverlappingMatch(
   if (target.length <= 1) return false;
   const next = content.indexOf(target, offset + 1);
   return next !== -1 && next + target.length <= limitEnd;
+}
+
+const MAX_AMBIGUOUS_CONTEXT_OCCURRENCES = 5;
+const MAX_AMBIGUOUS_CONTEXT_LOOKAROUND = 3;
+const MAX_AMBIGUOUS_CONTEXT_CHARS = 75;
+
+function getNormalizedLineAt(
+  normalizedContent: string,
+  lineStarts: number[],
+  lineNum: number,
+): string {
+  if (lineNum < 1 || lineNum > lineStarts.length) return "";
+  const start = lineStarts[lineNum - 1]!;
+  const rawEnd =
+    lineNum < lineStarts.length ? lineStarts[lineNum]! : normalizedContent.length;
+  const end =
+    rawEnd > start && normalizedContent[rawEnd - 1] === "\n" ? rawEnd - 1 : rawEnd;
+  return normalizedContent.slice(start, end);
+}
+
+function formatAmbiguousSideSnippet(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.length > MAX_AMBIGUOUS_CONTEXT_CHARS
+    ? `${sliceSafeChars(trimmed, MAX_AMBIGUOUS_CONTEXT_CHARS - 3)}...`
+    : trimmed;
+}
+
+function findNearestNonEmptyLine(
+  normalizedContent: string,
+  lineStarts: number[],
+  fromLine: number,
+  step: -1 | 1,
+): { lineNum: number; text: string } | null {
+  for (let i = 1; i <= MAX_AMBIGUOUS_CONTEXT_LOOKAROUND; i++) {
+    const candidate = fromLine + step * i;
+    if (candidate < 1 || candidate > lineStarts.length) break;
+    const raw = getNormalizedLineAt(normalizedContent, lineStarts, candidate);
+    if (raw.trim().length > 0) {
+      return { lineNum: candidate, text: formatAmbiguousSideSnippet(raw) };
+    }
+  }
+  return null;
+}
+
+function formatAmbiguousMatchContexts(
+  normalizedContent: string,
+  lineStarts: number[],
+  foundOffsets: readonly number[],
+  targetLength: number,
+): string {
+  const capped = foundOffsets.slice(0, MAX_AMBIGUOUS_CONTEXT_OCCURRENCES);
+  const entries: string[] = [];
+  for (const offset of capped) {
+    const startLine = offsetToLine(lineStarts, offset);
+    const endOffset = targetLength > 0 ? offset + targetLength - 1 : offset;
+    const endLine = offsetToLine(lineStarts, endOffset);
+    const before = findNearestNonEmptyLine(
+      normalizedContent,
+      lineStarts,
+      startLine,
+      -1,
+    );
+    const after = findNearestNonEmptyLine(
+      normalizedContent,
+      lineStarts,
+      endLine,
+      1,
+    );
+    if (!before && !after) continue;
+    const label = formatMatchLineRange(lineStarts, offset, targetLength);
+    const sides: string[] = [];
+    if (before) sides.push(`before L${before.lineNum}: ${before.text}`);
+    if (after) sides.push(`after L${after.lineNum}: ${after.text}`);
+    entries.push(`    - ${label}: ${sides.join(" | ")}`);
+  }
+  if (entries.length === 0) return "";
+  const headerSuffix =
+    foundOffsets.length > MAX_AMBIGUOUS_CONTEXT_OCCURRENCES
+      ? ` (first ${MAX_AMBIGUOUS_CONTEXT_OCCURRENCES} of ${foundOffsets.length})`
+      : "";
+  return `\n  Match context${headerSuffix}:\n${entries.join("\n")}`;
+}
+
+function detectEofNewlineHint(
+  normalizedContent: string,
+  normTarget: string,
+  windowStart: number,
+  windowEnd: number,
+  lineStarts: number[],
+  hasRange: boolean,
+): string | null {
+  if (normTarget.endsWith("\n") && !normalizedContent.endsWith("\n")) {
+    const stripped = normTarget.slice(0, -1);
+    if (stripped.length > 0 && normalizedContent.endsWith(stripped)) {
+      const offset = normalizedContent.length - stripped.length;
+      const loc = formatMatchLineRange(lineStarts, offset, stripped.length);
+      if (!hasRange || (offset >= windowStart && offset + stripped.length <= windowEnd)) {
+        return ` File has no trailing newline at EOF (${loc} matches without trailing '\\n'); omit the trailing '\\n' from target.`;
+      }
+      return ` Exact match without trailing '\\n' found outside range at ${loc} (file has no trailing newline at EOF).`;
+    }
+  } else if (normTarget.endsWith("\n\n") && normalizedContent.endsWith("\n")) {
+    const stripped = normTarget.slice(0, -1);
+    if (stripped.length > 0 && normalizedContent.endsWith(stripped)) {
+      const offset = normalizedContent.length - stripped.length;
+      const loc = formatMatchLineRange(lineStarts, offset, stripped.length);
+      if (!hasRange || (offset >= windowStart && offset + stripped.length <= windowEnd)) {
+        return ` Target has an extra trailing newline ('\\n') at EOF (${loc}); omit the extra trailing '\\n'.`;
+      }
+      return ` Match without extra trailing '\\n' found outside range at ${loc}.`;
+    }
+  }
+  return null;
 }
 
 function formatMissingTargetHint(
@@ -945,10 +1187,14 @@ function planHunksForContent(
             );
             continue;
           }
-          const effStart = hunk.startLine ?? 1;
-          const effEnd = hunk.endLine ?? lineStarts.length;
+          const effStart = Math.max(1, Math.trunc(hunk.startLine ?? 1));
+          const effEnd = Math.min(
+            lineStarts.length,
+            Math.trunc(hunk.endLine ?? lineStarts.length),
+          );
           const fileLines = getFileLines();
           const trimmedFileLines = getTrimmedFileLines();
+          const coversFullFile = effStart <= 1 && effEnd >= fileLines.length;
           const outStart =
             fileLines.length > MAX_WS_SCAN_LINES
               ? Math.max(1, effStart - HUGE_FILE_FALLBACK_WINDOW_RADIUS)
@@ -957,44 +1203,101 @@ function planHunksForContent(
             fileLines.length > MAX_WS_SCAN_LINES
               ? Math.min(fileLines.length, effEnd + HUGE_FILE_FALLBACK_WINDOW_RADIUS)
               : undefined;
-          const wsHint =
-            detectWhitespaceMismatchHint(
-              fileLines,
-              normTarget,
-              effStart,
-              effEnd,
-              false,
-              trimmedFileLines,
-            ) ||
-            detectWhitespaceMismatchHint(
-              fileLines,
-              normTarget,
-              outStart,
-              outEnd,
-              true,
-              trimmedFileLines,
-            ) ||
-            "";
+          const inRangeWsHint = detectWhitespaceMismatchHint(
+            fileLines,
+            normTarget,
+            effStart,
+            effEnd,
+            false,
+            trimmedFileLines,
+          );
+          const outRangeWsHint =
+            !inRangeWsHint && !coversFullFile
+              ? detectWhitespaceMismatchHint(
+                  fileLines,
+                  normTarget,
+                  outStart,
+                  outEnd,
+                  true,
+                  trimmedFileLines,
+                )
+              : null;
+          const eofHint =
+            !inRangeWsHint && !outRangeWsHint
+              ? detectEofNewlineHint(
+                  normalizedContent,
+                  normTarget,
+                  windowStart,
+                  windowEnd,
+                  lineStarts,
+                  true,
+                )
+              : null;
+          const wsHint = inRangeWsHint || outRangeWsHint || eofHint || "";
+          const isSmallRange = effEnd - effStart + 1 <= MAX_NEARBY_LINES - 4;
           let snippetHint: string;
-          if (effEnd - effStart + 1 > MAX_NEARBY_LINES - 4) {
+          if (inRangeWsHint) {
+            snippetHint = isSmallRange
+              ? formatNearbyLines(fileLines, hunk.startLine, hunk.endLine)
+              : findClosestRegionMatch(
+                  fileLines,
+                  normTarget,
+                  effStart,
+                  effEnd,
+                  trimmedFileLines,
+                )?.snippet || formatNearbyLines(fileLines, effStart, effEnd);
+          } else if (outRangeWsHint) {
             snippetHint =
-              findClosestRegionSnippet(
-                fileLines,
-                normTarget,
-                effStart,
-                effEnd,
-                trimmedFileLines,
-              ) ||
-              findClosestRegionSnippet(
+              findClosestRegionMatch(
                 fileLines,
                 normTarget,
                 outStart,
                 outEnd,
                 trimmedFileLines,
-              ) ||
-              formatNearbyLines(fileLines, effStart, effEnd);
+                true,
+              )?.snippet || formatNearbyLines(fileLines, hunk.startLine, hunk.endLine);
+          } else if (eofHint) {
+            snippetHint =
+              findClosestRegionMatch(
+                fileLines,
+                normTarget,
+                coversFullFile ? undefined : outStart,
+                coversFullFile ? undefined : outEnd,
+                trimmedFileLines,
+              )?.snippet || formatNearbyLines(fileLines, hunk.startLine, hunk.endLine);
           } else {
-            snippetHint = formatNearbyLines(fileLines, hunk.startLine, hunk.endLine);
+            const inMatch = findClosestRegionMatch(
+              fileLines,
+              normTarget,
+              effStart,
+              effEnd,
+              trimmedFileLines,
+            );
+            const outMatch =
+              !coversFullFile && (!inMatch || inMatch.score < 8)
+                ? findClosestRegionMatch(
+                    fileLines,
+                    normTarget,
+                    outStart,
+                    outEnd,
+                    trimmedFileLines,
+                    true,
+                  )
+                : null;
+            const useOutMatch =
+              outMatch !== null &&
+              (inMatch === null ||
+                outMatch.score > Math.max(inMatch.score * 1.5, inMatch.score + 4));
+            if (useOutMatch) {
+              snippetHint = `${outMatch.firstMismatchNote}${outMatch.snippet}`;
+            } else if (isSmallRange) {
+              const nearby = formatNearbyLines(fileLines, hunk.startLine, hunk.endLine);
+              snippetHint = inMatch ? `${inMatch.firstMismatchNote}${nearby}` : nearby;
+            } else {
+              snippetHint = inMatch
+                ? `${inMatch.firstMismatchNote}${inMatch.snippet}`
+                : formatNearbyLines(fileLines, effStart, effEnd);
+            }
           }
           hint = formatMissingTargetHint(wsHint, snippetHint, hint);
         }
@@ -1009,14 +1312,26 @@ function planHunksForContent(
             undefined,
             false,
             trimmedFileLines,
-          ) || "";
-        const snippetHint = findClosestRegionSnippet(
+          ) ||
+          detectEofNewlineHint(
+            normalizedContent,
+            normTarget,
+            windowStart,
+            windowEnd,
+            lineStarts,
+            false,
+          ) ||
+          "";
+        const closest = findClosestRegionMatch(
           fileLines,
           normTarget,
           undefined,
           undefined,
           trimmedFileLines,
         );
+        const snippetHint = closest
+          ? `${wsHint ? "" : closest.firstMismatchNote}${closest.snippet}`
+          : "";
         hint = formatMissingTargetHint(wsHint, snippetHint, hint);
       }
       errors.push(
@@ -1040,13 +1355,33 @@ function planHunksForContent(
         .slice(0, 10)
         .map((o) => formatMatchLineRange(lineStarts, o, normTarget.length, ""))
         .join(", ");
+      const hasRange = hunk.startLine !== undefined || hunk.endLine !== undefined;
+      const totalLines = lineStarts.length;
+      const windowStartLine =
+        hunk.startLine !== undefined ? Math.trunc(hunk.startLine) : 1;
+      const windowEndLine = Math.min(
+        totalLines,
+        hunk.endLine !== undefined ? Math.trunc(hunk.endLine) : totalLines,
+      );
+      const contextHint = formatAmbiguousMatchContexts(
+        normalizedContent,
+        lineStarts,
+        foundOffsets,
+        normTarget.length,
+      );
       if (foundOffsets.length === 1) {
+        const rangeGuidance = hasRange
+          ? `Searched within lines ${windowStartLine}-${windowEndLine}; include more surrounding text to make the match unambiguous.`
+          : "Include more surrounding text to make the match unambiguous.";
         errors.push(
-          `${displayPath} hunk #${idx + 1}: target has overlapping matches (line: ${lines}). Include more surrounding text to make the match unambiguous. Set replaceAll: true only if non-overlapping matches in scope should all change.`,
+          `${displayPath} hunk #${idx + 1}: target has overlapping matches (line: ${lines}). ${rangeGuidance} Set replaceAll: true only if non-overlapping matches in scope should all change.${contextHint}`,
         );
       } else {
+        const rangeGuidance = hasRange
+          ? `Searched within lines ${windowStartLine}-${windowEndLine}; narrow startLine/endLine or include more surrounding text.`
+          : "Narrow the line bounds or include more surrounding text.";
         errors.push(
-          `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). Narrow the line bounds or include more surrounding text. Set replaceAll: true only if every match in scope should change.`,
+          `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). ${rangeGuidance} Set replaceAll: true only if every match in scope should change.${contextHint}`,
         );
       }
       continue;

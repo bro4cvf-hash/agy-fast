@@ -320,6 +320,35 @@ describe("agy-fast evolution feedback system", () => {
     await assert.rejects(fs.stat(getFeedbackStorePath(tmpRepo)));
   });
 
+  it("suppresses mcp:run_checks:batch-one for explicit shell overrides or failures", async () => {
+    const observer = createMcpTelemetryObserver({
+      env: { AGY_FAST_FEEDBACK: "on", AGY_FAST_FEEDBACK_REPO: tmpRepo },
+      sessionId: "run-checks-single-override-1",
+    });
+    observer.observe({
+      tool: "run_checks",
+      rawArgs: {
+        shell: "powershell",
+        commands: [{ command: "Write-Output ok" }],
+      },
+      workspaceDir: "/work/clean-app",
+      result: { text: "Checks: 1/1 passed (wall: 45ms)\n- [PASS 40ms] check", isError: false },
+      durationMs: 50,
+    });
+    observer.observe({
+      tool: "run_checks",
+      rawArgs: {
+        commands: [{ command: "npm test" }],
+      },
+      workspaceDir: "/work/clean-app",
+      result: { text: "Checks: 0/1 passed, 1 failed (wall: 200ms)\n\n## [FAIL (exit 1) 195ms] test", isError: false },
+      durationMs: 210,
+    });
+    await observer.flush();
+
+    await assert.rejects(fs.stat(getFeedbackStorePath(tmpRepo)));
+  });
+
   it("classifies missing/relative cwd host guard errors as low-severity mcp:missing-cwd bypass", async () => {
     const observer = createMcpTelemetryObserver({
       env: { AGY_FAST_FEEDBACK: "on", AGY_FAST_FEEDBACK_REPO: tmpRepo },

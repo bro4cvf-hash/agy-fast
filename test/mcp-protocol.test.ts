@@ -1992,4 +1992,187 @@ describe("MCP Stdio Server end-to-end", () => {
     const unsetEnv = buildCleanServerEnv({ AGY_FAST_FEEDBACK: undefined });
     assert.equal("AGY_FAST_FEEDBACK" in unsetEnv, false);
   });
+
+  it("exposes cwd descriptions on all 5 tools, exclude on batch_search, and tailored missing-cwd guidance within 1280B", async () => {
+    const runInProcessMcp = async (
+      msgs: unknown[],
+      options: Parameters<typeof createAgyFastServer>[0] = {},
+    ): Promise<Array<Record<string, unknown>>> => {
+      const server = createAgyFastServer({
+        env: buildCleanServerEnv(),
+        ...options,
+      });
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let stdout = "";
+      output.on("data", (chunk) => {
+        stdout += chunk.toString("utf8");
+      });
+      const exited = new Promise<void>((resolve) => {
+        server.listen(input, output, resolve);
+      });
+      for (const msg of msgs) {
+        input.write(`${JSON.stringify(msg)}\n`);
+      }
+      input.end();
+      await exited;
+      return stdout
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+    };
+
+    for (const mode of ["array", "string"] as const) {
+      for (const schemaCompat of ["standard", "minimal"] as const) {
+        const lines = await runInProcessMcp(
+          [
+            {
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                clientInfo: { name: "test", version: "1.0.0" },
+              },
+            },
+            { jsonrpc: "2.0", method: "notifications/initialized" },
+            { jsonrpc: "2.0", id: 2, method: "tools/list" },
+          ],
+          { configEditsFormat: mode, schemaCompat },
+        );
+        const tools = (
+          lines.find((l) => l.id === 2)?.result as {
+            tools: Array<{
+              name: string;
+              description: string;
+              inputSchema: { properties?: Record<string, unknown> };
+            }>;
+          }
+        ).tools;
+        assert.equal(tools.length, 5);
+        for (const tool of tools) {
+          const bytes = Buffer.byteLength(JSON.stringify(tool), "utf8");
+          assert.ok(
+            bytes <= 1280,
+            `${tool.name} (${mode}/${schemaCompat}) is ${bytes}B, exceeding 1280B budget`,
+          );
+          const cwdProp = tool.inputSchema.properties?.cwd as {
+            type?: string;
+            description?: string;
+          };
+          assert.equal(cwdProp?.type, "string");
+          assert.ok(
+            typeof cwdProp?.description === "string" && cwdProp.description.length > 0,
+            `${tool.name} must expose cwd.description`,
+          );
+          assert.match(cwdProp.description, /roots\/list/i);
+        }
+
+        const batchTool = tools.find((t) => t.name === "batch_search")!;
+        assert.match(batchTool.description, /exclude/i);
+        assert.match(batchTool.description, /noIgnore.*\.git.*node_modules/i);
+        const batchQueryProps = (
+          (
+            batchTool.inputSchema.properties?.queries as {
+              items?: { properties?: Record<string, unknown> };
+            }
+          ).items?.properties ?? {}
+        );
+        assert.deepEqual(batchQueryProps.exclude, {
+          type: "array",
+          items: { type: "string" },
+        });
+
+        const applyTool = tools.find((t) => t.name === "apply_edits")!;
+        assert.match(applyTool.description, /Batch >=2 files or >=2 hunks in 1 file/i);
+        assert.match(applyTool.description, /never serial\/parallel edit_file\/write_file/i);
+        assert.match(applyTool.description, /One edits entry per file/);
+        assert.match(applyTool.description, /Omit line bounds for a unique target/);
+        assert.match(applyTool.description, /external dirs/i);
+
+        const runChecksTool = tools.find((t) => t.name === "run_checks")!;
+        assert.match(runChecksTool.description, /ANY >=2 independent/i);
+        assert.match(runChecksTool.description, /parallel run_command/i);
+        assert.match(runChecksTool.description, /1 noisy command \(>10 KB\)/i);
+        assert.match(runChecksTool.description, /1 short low-output command \(<120s\)/i);
+        assert.match(runChecksTool.description, />150s\/long jobs on run_command/i);
+        assert.match(runChecksTool.description, /1-line pass summary/i);
+        assert.doesNotMatch(runChecksTool.description, /hides pass logs/i);
+      }
+    }
+
+    // Tailored missing-cwd and relative-cwd guidance when host omits roots/list in plugin dir
+    const fakePluginDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-cwd-hint-"));
+    try {
+      await fs.writeFile(
+        path.join(fakePluginDir, "plugin.json"),
+        JSON.stringify({ name: "agy-fast" }),
+        "utf8",
+      );
+      const errLines = await runInProcessMcp(
+        [
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "hub", version: "2.35.0" } },
+          },
+          { jsonrpc: "2.0", method: "notifications/initialized" },
+          {
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "batch_search", arguments: { queries: [{ type: "glob", pattern: "*" }] } },
+          },
+          {
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "run_checks", arguments: { commands: [{ command: "echo ok" }] } },
+          },
+          {
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "batch_search", arguments: { cwd: "src", queries: [{ type: "glob", pattern: "*" }] } },
+          },
+          {
+            jsonrpc: "2.0",
+            id: 5,
+            method: "tools/call",
+            params: { name: "run_checks", arguments: { cwd: "src", commands: [{ command: "echo ok" }] } },
+          },
+        ],
+        { processCwd: () => fakePluginDir, pluginRoot: fakePluginDir },
+      );
+
+      const getText = (id: number) => {
+        const resp = errLines.find((l) => l.id === id) as {
+          result?: { isError?: boolean; content?: Array<{ text?: string }> };
+        };
+        assert.equal(resp?.result?.isError, true, `Expected error for call id=${id}`);
+        return resp?.result?.content?.[0]?.text ?? "";
+      };
+
+      const omittedSearch = getText(2);
+      assert.match(omittedSearch, /'cwd' is required because this host did not report a workspace root via MCP roots\/list/);
+      assert.match(omittedSearch, /or pass an absolute 'path' on every query/);
+
+      const omittedChecks = getText(3);
+      assert.match(omittedChecks, /'cwd' is required because this host did not report a workspace root via MCP roots\/list/);
+      assert.match(omittedChecks, /or pass an absolute 'cwd' on every command/);
+
+      const relSearch = getText(4);
+      assert.match(relSearch, /'cwd' must be an absolute workspace path because this host did not report a workspace root via MCP roots\/list/);
+      assert.match(relSearch, /omit 'cwd' and pass an absolute 'path' on every query/);
+
+      const relChecks = getText(5);
+      assert.match(relChecks, /'cwd' must be an absolute workspace path because this host did not report a workspace root via MCP roots\/list/);
+      assert.match(relChecks, /omit 'cwd' and pass an absolute 'cwd' on every command/);
+    } finally {
+      await fs.rm(fakePluginDir, { recursive: true, force: true });
+    }
+  });
 });

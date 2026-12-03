@@ -3582,4 +3582,388 @@ describe("apply_edits", () => {
     assert.match(explicitTimeoutRes.text, /Verify \[TIMEOUT in \d+ms\]/);
     assert.doesNotMatch(explicitTimeoutRes.text, /verify hit default 60s timeout/);
   });
+
+  it("includes compact before/after disambiguation context for ambiguous single-line, multi-line, >5, and bounded matches", async () => {
+    const disambigDir = path.join(tmpDir, "ambiguous-disambiguation");
+    await fs.mkdir(disambigDir, { recursive: true });
+
+    // 1. Single-line ambiguous target with blank lines separating context up to 3 lines away + long line truncation
+    const singleFile = path.join(disambigDir, "single.ts");
+    const longBeforeLine = "  // " + "alphaContext_".repeat(10) + "END";
+    await fs.writeFile(
+      singleFile,
+      [
+        longBeforeLine,
+        "",
+        "  return computeResult();",
+        "  // after first",
+        "function secondHandler() {",
+        "  return computeResult();",
+        "",
+        "",
+        "  // after second across blanks",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const singleRes = await runApplyEdits({
+      cwd: disambigDir,
+      edits: [
+        {
+          path: "single.ts",
+          hunks: [{ target: "return computeResult();", replacement: "return 0;" }],
+        },
+      ],
+    });
+    assert.equal(singleRes.isError, true);
+    assert.match(singleRes.text, /single\.ts hunk #1: target matched 2 times \(lines: 3, 6\)\./);
+    assert.match(singleRes.text, /Set replaceAll: true only if every match in scope should change\./);
+    assert.match(singleRes.text, /L3: before L1: \/\/ alphaContext_.*\.\.\. \| after L4: \/\/ after first/);
+    assert.match(singleRes.text, /L6: before L5: function secondHandler\(\) \{ \| after L9: \/\/ after second across blanks/);
+
+    // 2. Multi-line ambiguous target reports full range + before/after context
+    const multiFile = path.join(disambigDir, "multi.ts");
+    await fs.writeFile(
+      multiFile,
+      [
+        "function firstBlock() {",
+        "  const stepA = 1;",
+        "  const stepB = 2;",
+        "  return stepA + stepB;",
+        "}",
+        "function secondBlock() {",
+        "  const stepA = 1;",
+        "  const stepB = 2;",
+        "  return stepA + stepB;",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const multiRes = await runApplyEdits({
+      cwd: disambigDir,
+      edits: [
+        {
+          path: "multi.ts",
+          hunks: [
+            {
+              target: "  const stepA = 1;\n  const stepB = 2;",
+              replacement: "  const stepA = 10;",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(multiRes.isError, true);
+    assert.match(multiRes.text, /multi\.ts hunk #1: target matched 2 times \(lines: 2-3, 7-8\)\./);
+    assert.match(multiRes.text, /L2-L3: before L1: function firstBlock\(\) \{ \| after L4: return stepA \+ stepB;/);
+    assert.match(multiRes.text, /L7-L8: before L6: function secondBlock\(\) \{ \| after L9: return stepA \+ stepB;/);
+
+    // 3. More than 5 occurrences: (lines: ...) lists up to 10, while context is capped at 5
+    const manyFile = path.join(disambigDir, "many.ts");
+    const manyLines: string[] = [];
+    for (let i = 1; i <= 12; i++) {
+      manyLines.push(`function fn_${i}() {`);
+      manyLines.push("  const flag = true;");
+      manyLines.push(`  return ${i};`);
+      manyLines.push("}");
+    }
+    await fs.writeFile(manyFile, manyLines.join("\n") + "\n", "utf8");
+
+    const manyRes = await runApplyEdits({
+      cwd: disambigDir,
+      edits: [
+        {
+          path: "many.ts",
+          hunks: [{ target: "const flag = true;", replacement: "const flag = false;" }],
+        },
+      ],
+    });
+    assert.equal(manyRes.isError, true);
+    assert.match(
+      manyRes.text,
+      /many\.ts hunk #1: target matched 12 times \(lines: 2, 6, 10, 14, 18, 22, 26, 30, 34, 38\)\./,
+    );
+    assert.match(manyRes.text, /Match context \(first 5 of 12\):/);
+    assert.match(manyRes.text, /L2: before L1: function fn_1\(\) \{ \| after L3: return 1;/);
+    assert.match(manyRes.text, /L18: before L17: function fn_5\(\) \{ \| after L19: return 5;/);
+    assert.doesNotMatch(manyRes.text, /function fn_6\(\)/);
+
+    // 4. Explicit startLine/endLine notes searched window and still includes context
+    const boundedRes = await runApplyEdits({
+      cwd: disambigDir,
+      edits: [
+        {
+          path: "many.ts",
+          hunks: [
+            {
+              startLine: 5,
+              endLine: 16,
+              target: "const flag = true;",
+              replacement: "const flag = false;",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(boundedRes.isError, true);
+    assert.match(
+      boundedRes.text,
+      /many\.ts hunk #1: target matched 3 times \(lines: 6, 10, 14\)\. Searched within lines 5-16; narrow startLine\/endLine or include more surrounding text\. Set replaceAll: true only if every match in scope should change\./,
+    );
+    assert.match(boundedRes.text, /L6: before L5: function fn_2\(\) \{ \| after L7: return 2;/);
+    assert.match(boundedRes.text, /L14: before L13: function fn_4\(\) \{ \| after L15: return 4;/);
+    assert.doesNotMatch(boundedRes.text, /function fn_1\(\)/);
+  });
+
+  it("highlights first differing line in multi-line closest matches, flags trailing-whitespace details, locates out-of-range closest matches, and detects EOF newline mismatches", async () => {
+    const diagDir = path.join(tmpDir, "sharper-miss-hints");
+    await fs.mkdir(diagDir, { recursive: true });
+
+    // 1. Multi-line target with blank line + deep mismatch (>14 lines into block) centers snippet on differing line
+    const deepFile = path.join(diagDir, "deep.ts");
+    const deepLines = [
+      "export function longPipeline(input: string) {",
+      "",
+      ...Array.from({ length: 16 }, (_, i) => `  const step_${i + 1} = transformStep(${i + 1}, input);`),
+      "  const finalResult = finalizeActual(step_16);",
+      "  return finalResult;",
+      "}",
+    ];
+    await fs.writeFile(deepFile, deepLines.join("\n") + "\n", "utf8");
+
+    const deepTarget = [
+      "export function longPipeline(input: string) {",
+      "",
+      ...Array.from({ length: 16 }, (_, i) => `  const step_${i + 1} = transformStep(${i + 1}, input);`),
+      "  const finalResult = finalizeExpected(step_16);",
+      "  return finalResult;",
+      "}",
+    ].join("\n");
+
+    const deepMiss = await runApplyEdits({
+      cwd: diagDir,
+      dryRun: true,
+      edits: [{ path: "deep.ts", hunks: [{ target: deepTarget, replacement: "// replaced" }] }],
+    });
+    assert.equal(deepMiss.isError, true);
+    assert.match(
+      deepMiss.text,
+      /First differing line at target line 19 \(file L19\): target has "const finalResult = finalizeExpected\(step_16\);", file has "const finalResult = finalizeActual\(step_16\);"\./,
+    );
+    assert.match(deepMiss.text, /Closest match near line 1 around mismatch at L19 \(lines 14-21\):/);
+    assert.match(deepMiss.text, /19:   const finalResult = finalizeActual\(step_16\);/);
+
+    // 2. Multi-line target with blank line mismatch pinpoints blank vs non-blank line
+    const blankFile = path.join(diagDir, "blank.ts");
+    await fs.writeFile(
+      blankFile,
+      ["function calc() {", "  const a = 1;", "", "  return a;", "}"].join("\n") + "\n",
+      "utf8",
+    );
+    const blankMiss = await runApplyEdits({
+      cwd: diagDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "blank.ts",
+          hunks: [
+            {
+              target: ["function calc() {", "  const a = 1;", "  const b = 2;", "  return a;", "}"].join("\n"),
+              replacement: "// x",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(blankMiss.isError, true);
+    assert.match(
+      blankMiss.text,
+      /First differing line at target line 3 \(file L3\): file has blank line, target has "const b = 2;"\./,
+    );
+
+    // 3. Trailing-whitespace-only differences pinpoint exact line(s) and whitespace counts (capped at 3)
+    const wsDetailFile = path.join(diagDir, "trailing-detail.ts");
+    await fs.writeFile(
+      wsDetailFile,
+      [
+        "const a = 1;  ",
+        "const b = 2;\t",
+        "const c = 3;",
+        "const d = 4;   ",
+        "const e = 5; ",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const wsDetailMiss = await runApplyEdits({
+      cwd: diagDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "trailing-detail.ts",
+          hunks: [
+            {
+              target: [
+                "const a = 1;",
+                "const b = 2;",
+                "const c = 3; ",
+                "const d = 4;",
+                "const e = 5;",
+              ].join("\n"),
+              replacement: "// x",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(wsDetailMiss.isError, true);
+    assert.match(
+      wsDetailMiss.text,
+      /Whitespace mismatch at L1-L5: trailing horizontal whitespace mismatch\. Trailing whitespace differs on L1 \(file: 2 spaces, target: none\), L2 \(file: 1 tab, target: none\), L3 \(file: none, target: 1 space\) \(\+2 more\)\./,
+    );
+
+    // 4. Narrow startLine/endLine where target drifted outside range AND changed a line -> shows out-of-range closest match
+    const driftMissFile = path.join(diagDir, "drift-miss.ts");
+    const driftMissLines = [
+      ...Array.from({ length: 40 }, (_, i) => `const header_${i + 1} = ${i + 1};`),
+      "function computeTotal(items: number[]) {",
+      "  const sum = items.reduce((acc, n) => acc + n, 0);",
+      "  return sum * 2;",
+      "}",
+    ];
+    await fs.writeFile(driftMissFile, driftMissLines.join("\n") + "\n", "utf8");
+
+    const narrowOutMiss = await runApplyEdits({
+      cwd: diagDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "drift-miss.ts",
+          hunks: [
+            {
+              startLine: 1,
+              endLine: 10,
+              target: [
+                "function computeTotal(items: number[]) {",
+                "  const sum = items.reduce((acc, n) => acc + n, 0);",
+                "  return sum;",
+                "}",
+              ].join("\n"),
+              replacement: "// x",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(narrowOutMiss.isError, true);
+    assert.match(
+      narrowOutMiss.text,
+      /First differing line at target line 3 \(file L43\): target has "return sum;", file has "return sum \* 2;"\./,
+    );
+    assert.match(narrowOutMiss.text, /Closest match outside range near line 41 \(lines 39-44\):/);
+    assert.doesNotMatch(narrowOutMiss.text, /Nearby lines/);
+
+    // 5. Narrow startLine/endLine where target drifted outside range with whitespace mismatch -> shows out-of-range snippet
+    const narrowWsOutMiss = await runApplyEdits({
+      cwd: diagDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "drift-miss.ts",
+          hunks: [
+            {
+              startLine: 1,
+              endLine: 10,
+              target: "function computeTotal(items: number[]) {\n    const sum = items.reduce((acc, n) => acc + n, 0);\n}",
+              replacement: "// x",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(narrowWsOutMiss.isError, true);
+    assert.match(narrowWsOutMiss.text, /Closest match outside range near line 41/);
+
+    // 6. Wide startLine/endLine with weak in-range token match still prefers strong out-of-range match
+    const weakInFile = path.join(diagDir, "weak-in-range.ts");
+    await fs.writeFile(
+      weakInFile,
+      [
+        "function helperOne() {",
+        "  return 0;",
+        "}",
+        ...Array.from({ length: 30 }, (_, i) => `const mid_${i} = ${i};`),
+        "export function realTargetFn(alpha: string, beta: number) {",
+        "  const combined = `${alpha}:${beta}`;",
+        "  return combined.trim();",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const weakInRes = await runApplyEdits({
+      cwd: diagDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "weak-in-range.ts",
+          hunks: [
+            {
+              startLine: 1,
+              endLine: 25,
+              target: [
+                "export function realTargetFn(alpha: string, beta: number) {",
+                "  const combined = `${alpha}:${beta}`;",
+                "  return combined.toUpperCase();",
+                "}",
+              ].join("\n"),
+              replacement: "// x",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(weakInRes.isError, true);
+    assert.match(weakInRes.text, /Closest match outside range near line 34/);
+    assert.match(
+      weakInRes.text,
+      /First differing line at target line 3 \(file L36\): target has "return combined\.toUpperCase\(\);", file has "return combined\.trim\(\);"\./,
+    );
+
+    // 7. EOF trailing newline mismatches (file lacks trailing '\n', or target has extra trailing '\n\n')
+    const noNlFile = path.join(diagDir, "no-eof-nl.ts");
+    await fs.writeFile(noNlFile, "const first = 1;\nconst last = 2;", "utf8");
+    const noNlRes = await runApplyEdits({
+      cwd: diagDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "no-eof-nl.ts",
+          hunks: [{ target: "const last = 2;\n", replacement: "const last = 3;" }],
+        },
+      ],
+    });
+    assert.equal(noNlRes.isError, true);
+    assert.match(
+      noNlRes.text,
+      /File has no trailing newline at EOF \(L2 matches without trailing '\\n'\); omit the trailing '\\n' from target\./,
+    );
+
+    const singleNlFile = path.join(diagDir, "single-eof-nl.ts");
+    await fs.writeFile(singleNlFile, "const first = 1;\nconst last = 2;\n", "utf8");
+    const extraNlRes = await runApplyEdits({
+      cwd: diagDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "single-eof-nl.ts",
+          hunks: [{ target: "const last = 2;\n\n", replacement: "const last = 3;\n" }],
+        },
+      ],
+    });
+    assert.equal(extraNlRes.isError, true);
+    assert.match(
+      extraNlRes.text,
+      /Target has an extra trailing newline \('\\n'\) at EOF \(L2\); omit the extra trailing '\\n'\./,
+    );
+  });
 });

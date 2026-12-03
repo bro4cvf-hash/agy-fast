@@ -65,7 +65,7 @@ export function formatCliUsage(): string {
     "  slice   | read_slices   <path:start-end,...> [--outline <file>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
     "  search  | batch_search  [--text <p>] [--regex <p>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
     "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
-    "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>]",
+    "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>] [--exclude <g>]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
     "                          [--context <0..10>] [--max-results <N>] [--max-depth <N>] [-i|--ignore-case] [--multiline] [--no-ignore]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
@@ -215,10 +215,13 @@ function parseJsonPayload(
   throw new Error(`JSON input for '${tool}' must be an object (or shorthand array).`);
 }
 
+type CliSearchQuery = SearchQuery & { exclude?: string[] };
+
 interface SearchQueryModifiers {
   path?: string;
   fileType?: string;
   glob?: string;
+  exclude?: string[];
   outputMode?: "content" | "files_with_matches" | "count";
   sortBy?: "path" | "mtime";
   contextLines?: number;
@@ -233,13 +236,17 @@ function applySearchModifiers(
   q: SearchQuery,
   mods: SearchQueryModifiers,
 ): SearchQuery {
-  return {
+  const existingExclude = (q as CliSearchQuery).exclude;
+  const result: CliSearchQuery = {
     ...q,
     ...(mods.path !== undefined && q.path === undefined ? { path: mods.path } : {}),
     ...(mods.fileType !== undefined && q.fileType === undefined
       ? { fileType: mods.fileType }
       : {}),
     ...(mods.glob !== undefined && q.glob === undefined ? { glob: mods.glob } : {}),
+    ...(mods.exclude !== undefined && existingExclude === undefined
+      ? { exclude: [...mods.exclude] }
+      : {}),
     ...(mods.outputMode !== undefined && q.outputMode === undefined
       ? { outputMode: mods.outputMode }
       : {}),
@@ -263,6 +270,7 @@ function applySearchModifiers(
       ? { noIgnore: mods.noIgnore }
       : {}),
   };
+  return result;
 }
 
 const SEARCH_QUERY_TYPES = new Set<SearchQuery["type"]>([
@@ -291,6 +299,7 @@ const VALUE_LONG_FLAGS = new Set([
   "--paths",
   "--file-type",
   "--glob-filter",
+  "--exclude",
   "--output-mode",
   "--sort-by",
   "--context",
@@ -346,7 +355,7 @@ function getMisusedFlagHint(tool: CliCanonicalTool, flag: string): string {
 
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
-    "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results --max-depth -i --ignore-case --multiline --no-ignore --max-chars --json --file --from-file --stdin",
+    "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --exclude --output-mode --sort-by --context -C --max-results --max-depth -i --ignore-case --multiline --no-ignore --max-chars --json --file --from-file --stdin",
   quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
   read_slices: "--cwd --outline -o --max-chars --json --file --from-file --stdin",
   apply_edits:
@@ -538,6 +547,11 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         pendingMods.glob = consumeValue();
         continue;
       }
+      if (arg === "--exclude") {
+        const val = consumeValue();
+        pendingMods.exclude = pendingMods.exclude ? [...pendingMods.exclude, val] : [val];
+        continue;
+      }
       if (arg === "--output-mode") {
         const mode = consumeValue();
         if (mode !== "content" && mode !== "files_with_matches" && mode !== "count") {
@@ -661,6 +675,32 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
   opts.trailingSearchType = pendingType;
   opts.trailingSearchMods = pendingMods;
   return opts;
+}
+
+function assembleBatchSearchQueries(opts: ParsedCliOptions): CliSearchQuery[] {
+  return [
+    ...opts.searchQueries.map((q, idx): SearchQuery =>
+      opts.trailingSearchType !== undefined && opts.implicitTypeQueryIndices.has(idx)
+        ? { ...q, type: opts.trailingSearchType }
+        : q,
+    ),
+    ...opts.positionals.map(
+      (pattern): SearchQuery => ({ type: opts.trailingSearchType ?? "text", pattern }),
+    ),
+  ].map((q) => applySearchModifiers(q, opts.trailingSearchMods) as CliSearchQuery);
+}
+
+export function parseBatchSearchCliArgs(rawArgs: string[]): {
+  cwd?: string;
+  queries: CliSearchQuery[];
+  maxChars?: number;
+} {
+  const opts = parseToolFlags("batch_search", rawArgs);
+  return {
+    ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+    queries: assembleBatchSearchQueries(opts),
+    ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
+  };
 }
 
 export async function runAgyFastCli(
@@ -832,16 +872,7 @@ export async function runAgyFastCli(
         ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
       };
     } else {
-      const queries: SearchQuery[] = [
-        ...opts.searchQueries.map((q, idx): SearchQuery =>
-          opts.trailingSearchType !== undefined && opts.implicitTypeQueryIndices.has(idx)
-            ? { ...q, type: opts.trailingSearchType }
-            : q,
-        ),
-        ...opts.positionals.map(
-          (pattern): SearchQuery => ({ type: opts.trailingSearchType ?? "text", pattern }),
-        ),
-      ].map((q) => applySearchModifiers(q, opts.trailingSearchMods));
+      const queries = assembleBatchSearchQueries(opts);
       if (queries.length === 0) {
         stderr.write(
           "Error: 'search' requires at least one query (--text/--regex/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).\n",

@@ -7,9 +7,11 @@ import { runChecks } from "../src/tools/run-checks.js";
 import {
   buildPowerShellUtf8Command,
   decodeProcessOutput,
+  encodePowerShellCommand,
   execBinaryAsync,
   extractExplicitWindowsPowerShellInvocation,
   formatPowerShellCommand,
+  MAX_PS_ENCODED_COMMAND_ARG_LEN,
   needsPowerShellOnWindows,
   parseWindowsCodePage,
   resetWindowsShellCache,
@@ -404,7 +406,7 @@ describe("run_checks", () => {
       "echo foo`; bar",
       "git status;",
       "git status;   ",
-      "git status;   \ngit diff",
+      "git status;   \n",
       "; echo leading",
     ];
     for (const cmd of mustStayOnCmd) {
@@ -414,6 +416,64 @@ describe("run_checks", () => {
         `Expected cmd.exe routing for: ${cmd}`,
       );
     }
+  });
+
+  it("routes multiline commands and statement-start '&' call operators to PowerShell while preserving cmd.exe '&'", () => {
+    const mustRouteToPowerShell = [
+      // Multiline commands (cmd.exe /c drops everything after the first newline)
+      "echo line1\necho line2",
+      "git status\r\ngit diff --stat",
+      "git status;   \ngit diff",
+      'node -e "console.log(1)"\nnode -e "console.log(2)"',
+      // Leading & statement-start PowerShell call operator '&'
+      '& "C:\\Program Files\\nodejs\\node.exe" -v',
+      "  & 'C:\\Tools\\my tool.exe' --help",
+      "& $nodeExe --version",
+      "& $env:NODE_EXE --version",
+      "echo hi; & \"C:\\bin\\b.exe\" -v",
+      "echo hi;&\"C:\\bin\\b.exe\" -v",
+      "echo hi | & \"C:\\bin\\b.exe\"",
+      "(& \"C:\\bin\\a.exe\")",
+      // $env:... and $var = alongside cmd '&' remain routed to PowerShell
+      'node "$env:FOO" & echo done',
+      "echo a & $env:FOO",
+      "$x = 1 & echo $x",
+    ];
+    for (const cmd of mustRouteToPowerShell) {
+      assert.equal(
+        needsPowerShellOnWindows(cmd),
+        true,
+        `Expected PowerShell routing for: ${JSON.stringify(cmd)}`,
+      );
+    }
+
+    const mustStayOnCmd = [
+      // Single-line commands with trailing newline only
+      "npm test\n",
+      "  echo ok  \r\n",
+      // Binary cmd.exe '&' command separators, redirections, and quoted '&'
+      "echo a & echo b",
+      "echo a&echo b",
+      '"C:\\bin\\a.exe" & echo b',
+      'echo a & "C:\\bin\\b.exe"',
+      "echo a 2>&1",
+      'echo "& foo"',
+      "echo '& foo'",
+      "echo a && echo b",
+      "echo a &",
+    ];
+    for (const cmd of mustStayOnCmd) {
+      assert.equal(
+        needsPowerShellOnWindows(cmd),
+        false,
+        `Expected cmd.exe routing for: ${JSON.stringify(cmd)}`,
+      );
+    }
+
+    // UTF-16LE Base64 encoding used by -EncodedCommand round-trips braces, quotes, newlines, and Unicode
+    const sampleScript = 'Write-Output "✔ {a}"\nWrite-Output \'b\'';
+    const b64 = encodePowerShellCommand(sampleScript);
+    assert.equal(Buffer.from(b64, "base64").toString("utf16le"), sampleScript);
   });
 
   it("decodes UTF-8, truncated UTF-8 tails, and legacy codepage buffers cleanly", () => {
@@ -834,6 +894,98 @@ describe("run_checks", () => {
       assert.match(res.text, /single-pipe-ok/);
       assert.doesNotMatch(res.text, /\uFFFD/);
       assert.doesNotMatch(res.text, /Set-PSReadLineOption/);
+    });
+
+    it("executes multiline commands, leading '&' call operators, braces/quotes, exit codes, and >24KB temp-file fallback on Windows", async () => {
+      const singleQuotedNodeBin = `'${process.execPath.replace(/'/g, "''")}'`;
+      const res = await runChecks({
+        outputMode: "full",
+        commands: [
+          {
+            name: "win-multiline-auto",
+            command: [
+              `node -e "console.log('ML_LINE_' + '1')"`,
+              `node -e "console.log('ML_LINE_' + '2')"`,
+            ].join("\n"),
+          },
+          {
+            name: "win-leading-call-dq",
+            command: `& ${nodeBin} -e "console.log('CALL_DQ_' + 'OK')"`,
+          },
+          {
+            name: "win-leading-call-sq",
+            command: `& ${singleQuotedNodeBin} -e "console.log('CALL_SQ_' + 'OK')"`,
+          },
+          {
+            name: "win-leading-call-var",
+            command: `$n = ${singleQuotedNodeBin}; & $n -e "console.log('CALL_VAR_' + 'OK')"`,
+          },
+          {
+            name: "win-ps-braces-and-quotes",
+            shell: "powershell",
+            command: [
+              '$items = @("a `"b`" c")',
+              `$items | ForEach-Object { "BRACE_OK:[$_]" }`,
+              `if ($true) { & ${nodeBin} -e 'console.log(JSON.stringify({ ok: true, count: 42 }))' }`,
+            ].join("\n"),
+          },
+          {
+            name: "win-ps-nonzero-native",
+            shell: "powershell",
+            command: `${nodeBin} -e "process.exit(2)"`,
+          },
+          {
+            name: "win-ps-nonzero-exit",
+            shell: "powershell",
+            command: 'Write-Output "BEFORE_EXIT_3"\nexit 3',
+          },
+          {
+            name: "win-ps-nonzero-throw",
+            shell: "powershell",
+            command: 'throw "PS_BOOM_ERR"',
+          },
+        ],
+      });
+
+      assert.equal(res.isError, false);
+      assert.match(res.text, /Checks: 5\/8 passed, 3 failed/);
+      assert.match(res.text, /ML_LINE_1[\r\n]+ML_LINE_2/);
+      assert.match(res.text, /CALL_DQ_OK/);
+      assert.match(res.text, /CALL_SQ_OK/);
+      assert.match(res.text, /CALL_VAR_OK/);
+      assert.match(res.text, /BRACE_OK:\[a "b" c\]/);
+      assert.match(res.text, /\{"ok":true,"count":42\}/);
+      assert.match(res.text, /## \[FAIL \(exit \d+\)\] win-ps-nonzero-native/);
+      assert.match(res.text, /## \[FAIL \(exit 3\)\] win-ps-nonzero-exit/);
+      assert.match(res.text, /BEFORE_EXIT_3/);
+      assert.match(res.text, /## \[FAIL \(exit 1\)\] win-ps-nonzero-throw/);
+      assert.match(res.text, /PS_BOOM_ERR/);
+
+      // Oversized PowerShell script (>24KB base64) falls back to UTF-8 BOM temp .ps1 file,
+      // propagates exit codes, and cleans up its temp directory afterward.
+      const padLen = Math.ceil(MAX_PS_ENCODED_COMMAND_ARG_LEN / 2);
+      const largePassCmd = `$pad = '${"x".repeat(padLen)}'\nWrite-Output "LARGE_OK:$($pad.Length):✔"`;
+      const largeFailCmd = `$pad = '${"y".repeat(padLen)}'\n& ${nodeBin} -e "process.exit(4)"`;
+      assert.ok(encodePowerShellCommand(buildPowerShellUtf8Command(largePassCmd)).length > MAX_PS_ENCODED_COMMAND_ARG_LEN);
+
+      const beforeEntries = new Set(await fs.readdir(os.tmpdir()));
+      const largeRes = await runChecks({
+        outputMode: "full",
+        shell: "powershell",
+        commands: [
+          { name: "large-pass", command: largePassCmd },
+          { name: "large-fail", command: largeFailCmd },
+        ],
+      });
+      const afterEntries = await fs.readdir(os.tmpdir());
+      const leakedPsDirs = afterEntries.filter(
+        (entry) => entry.startsWith("agy-fast-ps-") && !beforeEntries.has(entry),
+      );
+      assert.deepEqual(leakedPsDirs, []);
+      assert.equal(largeRes.isError, false);
+      assert.match(largeRes.text, /Checks: 1\/2 passed, 1 failed/);
+      assert.match(largeRes.text, new RegExp(`LARGE_OK:${padLen}:✔`));
+      assert.match(largeRes.text, /## \[FAIL \(exit 4\)\] large-fail/);
     });
 
     it("falls back cleanly without crashing when taskkill is unavailable on command timeout", async () => {

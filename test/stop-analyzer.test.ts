@@ -307,6 +307,58 @@ describe("analyzeTranscriptLines bypass:serial-edits artifact filtering", () => 
       ["bypass:serial-edits"],
     );
   });
+
+  it("excludes CLI/IDE artifact brain paths and write_file Append: true from bypass:serial-edits", () => {
+    const raw = buildTurnTranscript([
+      {
+        name: "write_file",
+        args: {
+          Path: "/home/dev/.gemini/antigravity-cli/brain/conv-cli/plan.md",
+        },
+      },
+      {
+        name: "edit_file",
+        args: {
+          Path: "/home/dev/.gemini/antigravity-ide/brain/conv-ide/walkthrough.md",
+        },
+      },
+      {
+        name: "write_file",
+        args: {
+          Path: "g:/repo/logs/run.log",
+          Content: "line 1\n",
+          Append: true,
+        },
+      },
+      {
+        name: "write_file",
+        args: {
+          Path: "g:/repo/logs/run.log",
+          Content: "line 2\n",
+          append: "true",
+        },
+      },
+      {
+        name: "write_file",
+        args: {
+          Path: "g:/repo/logs/run.log",
+          Content: "line 3\n",
+          Append: true,
+        },
+      },
+    ]);
+
+    const res = analyzeTranscriptLines(raw, {
+      lastStepIndex: -1,
+      sessionId: "conv-cli-ide-append",
+      workspaceDir: "g:/repo",
+    });
+
+    assert.equal(
+      res.events.some((e) => e.signature === "bypass:serial-edits"),
+      false,
+    );
+  });
 });
 
 describe("analyzeTranscriptLines bypass:serial-commands non-batchable filtering", () => {
@@ -425,6 +477,57 @@ describe("analyzeTranscriptLines bypass:serial-commands non-batchable filtering"
       false,
     );
   });
+
+  it("excludes IsDaemon variants, stringified >150s timeouts, and sequential single-command steps", () => {
+    const daemonAndLong = [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "start services" }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: "npm run dev", IsDaemon: true } },
+          { name: "run_command", args: { CommandLine: "npm run api", isDaemon: "true" } },
+          { name: "run_command", args: { CommandLine: "git status", WaitMsBeforeAsync: 10000 } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: "ffmpeg -i in.mp4 out.mp4",
+              WaitMsBeforeAsync: 10000,
+              NotificationTimeoutSeconds: JSON.stringify("300"),
+            },
+          },
+          { name: "run_command", args: { CommandLine: "git diff --stat", WaitMsBeforeAsync: 5000 } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "run_command", args: { CommandLine: "ls -la", WaitMsBeforeAsync: 5000 } }],
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "run_command", args: { CommandLine: "pwd", WaitMsBeforeAsync: 5000 } }],
+      }),
+    ].join("\n");
+
+    const res = analyzeTranscriptLines(daemonAndLong, {
+      lastStepIndex: -1,
+      sessionId: "conv-daemon-seq",
+      workspaceDir: "g:/repo",
+    });
+
+    assert.equal(
+      res.events.some((e) => e.signature === "bypass:serial-commands"),
+      false,
+    );
+  });
 });
 
 describe("analyzeTranscriptLines bypass:parallel-duplicate:apply_edits cwd packing", () => {
@@ -522,6 +625,105 @@ describe("analyzeTranscriptLines bypass:parallel-duplicate:apply_edits cwd packi
     assert.equal(
       res.events.some((e) => e.signature === "bypass:parallel-duplicate:apply_edits"),
       false,
+    );
+  });
+});
+
+describe("analyzeTranscriptLines swarm and custom subagent MCP/CLI guards", () => {
+  it("flags swarm add missing --cli and ignores monitor/narrator or briefed workers", () => {
+    const raw = [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "run swarm" }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [
+          {
+            name: "swarm",
+            args: { action: "add", name: "monitor", brief: "watch the board" },
+          },
+          {
+            name: "swarm",
+            args: {
+              action: "add",
+              name: "worker-ok",
+              brief: "Own src/foo.ts. Use agy-fast-mcp --cli search --path src --text foo",
+            },
+          },
+          {
+            name: "swarm",
+            args: {
+              action: "add",
+              name: "worker-miss",
+              brief: "Own src/bar.ts and edit it.",
+            },
+          },
+        ],
+      }),
+    ].join("\n");
+
+    const res = analyzeTranscriptLines(raw, {
+      lastStepIndex: -1,
+      sessionId: "conv-swarm-brief",
+      workspaceDir: "g:/AI/agy-fast",
+    });
+    assert.equal(
+      res.events.some((e) => e.signature === "bypass:swarm-missing-cli"),
+      true,
+    );
+
+    const okOnly = [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "run swarm" }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [
+          {
+            name: "swarm",
+            args: {
+              action: "add",
+              name: "worker-cli",
+              brief: 'Use node "dist/mcp-server.mjs" --cli check --compact "npm test"',
+            },
+          },
+        ],
+      }),
+    ].join("\n");
+    const okRes = analyzeTranscriptLines(okOnly, {
+      lastStepIndex: -1,
+      sessionId: "conv-swarm-ok",
+    });
+    assert.equal(
+      okRes.events.some((e) => e.signature === "bypass:swarm-missing-cli"),
+      false,
+    );
+  });
+
+  it("flags define_subagent when EnableMCPTools is omitted or false", () => {
+    const raw = [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "define subagent" }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [
+          {
+            name: "define_subagent",
+            args: { Name: "auditor", EnableMCPTools: false },
+          },
+          {
+            name: "define_subagent",
+            args: { Name: "fixer", EnableMCPTools: true },
+          },
+        ],
+      }),
+    ].join("\n");
+
+    const res = analyzeTranscriptLines(raw, {
+      lastStepIndex: -1,
+      sessionId: "conv-define-subagent",
+    });
+    assert.equal(
+      res.events.some((e) => e.signature === "bypass:subagent-missing-mcp"),
+      true,
     );
   });
 });

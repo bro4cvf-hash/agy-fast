@@ -16,6 +16,15 @@ export const DEFAULT_IGNORE_DIRS = new Set([
   ".svelte-kit",
   ".cache",
   ".turbo",
+  ".pnpm-store",
+  ".yarn",
+  ".bun",
+  ".wrangler",
+  ".vercel",
+  ".parcel-cache",
+  ".expo",
+  ".astro",
+  ".terraform",
   "coverage",
   "__pycache__",
   ".venv",
@@ -298,6 +307,8 @@ export interface WalkOptions {
   includeHidden?: boolean;
   ignoreDirs?: Set<string>;
   fileFilter?: (relPosixPath: string) => boolean;
+  /** Optional directory predicate evaluated before reading a subdirectory; return false to prune its subtree. */
+  dirFilter?: (relPosixDir: string, dirName: string) => boolean;
   /** Optional wall-clock soft budget in ms; stops cleanly and marks timedOut + truncated. */
   timeoutMs?: number;
   /** Optional cap on visited directories (readdir calls) to prevent runaway walks when few files match. */
@@ -320,6 +331,7 @@ export async function walkFiles(
   const includeHidden = options.includeHidden ?? false;
   const ignoreDirs = options.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
   const fileFilter = options.fileFilter;
+  const dirFilter = options.dirFilter;
   const timeoutMs =
     options.timeoutMs !== undefined &&
     Number.isFinite(options.timeoutMs) &&
@@ -467,6 +479,7 @@ export async function walkFiles(
       const relPosix = relDir ? `${relDir}/${name}` : name;
       if (entry.isDirectory()) {
         if (ignoreDirs.has(name)) continue;
+        if (dirFilter && !dirFilter(relPosix, name)) continue;
         subdirs.push({ abs: path.join(dir, name), rel: relPosix });
       } else if (entry.isFile()) {
         if (fileFilter && !fileFilter(relPosix)) continue;

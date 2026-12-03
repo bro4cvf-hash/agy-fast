@@ -563,6 +563,27 @@ function inferCwdFromExplicitAbsoluteTargets(
   return findCommonExistingDirSync(existingDirs);
 }
 
+function formatCwdGuidance(toolName: AgyFastToolName, kind: "omitted" | "relative"): string {
+  const base =
+    kind === "omitted"
+      ? "Pass the active workspace root explicitly in 'cwd'"
+      : "Pass an absolute workspace root in 'cwd'";
+  if (toolName === "batch_search") {
+    return kind === "omitted"
+      ? `${base} (or pass an absolute 'path' on every query).`
+      : `${base} (or omit 'cwd' and pass an absolute 'path' on every query).`;
+  }
+  if (toolName === "run_checks") {
+    return kind === "omitted"
+      ? `${base} (or pass an absolute 'cwd' on every command).`
+      : `${base} (or omit 'cwd' and pass an absolute 'cwd' on every command).`;
+  }
+  return `${base}.`;
+}
+
+const CWD_SCHEMA_DESCRIPTION =
+  "Absolute workspace root (required if no roots/list unless all targets are abs)";
+
 function buildApplyEditsToolDefinition(
   compat: ResolvedHostCompat,
 ): McpToolDefinition {
@@ -602,17 +623,17 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd works for external dirs / no roots/list.`;
+  const baseDesc = `Batch >=2 files or >=2 hunks in 1 file (never serial/parallel edit_file/write_file). One edits entry per file; exact target. Omit line bounds for a unique target (1-based). bestEffort writes valid; dryRun checks. verify in cwd (60s/4k, ${MCP_CALL_BUDGET_SEC}s max). diff +-2L; 8800B max; abs cwd for external dirs.`;
 
   return {
     name: "apply_edits",
     description: preferStringEdits
       ? baseDesc
-      : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,
+      : `${baseDesc} create XOR hunks; overwrite/replaceAll.`,
     inputSchema: {
       type: "object",
       properties: {
-        cwd: { type: "string" },
+        cwd: { type: "string", description: CWD_SCHEMA_DESCRIPTION },
         edits: editsSchema,
         dryRun: { type: "boolean" },
         bestEffort: { type: "boolean" },
@@ -700,7 +721,7 @@ export function createAgyFastServer(
         }
         return {
           ok: false,
-          error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started inside the plugin directory (${pluginFallbackDir}). Pass the active workspace root explicitly in 'cwd'.`,
+          error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started inside the plugin directory (${pluginFallbackDir}). ${formatCwdGuidance(toolName, "omitted")}`,
         };
       }
       const nonWorkspace = detectNonWorkspaceCwd(env, getProcessCwd());
@@ -714,7 +735,7 @@ export function createAgyFastServer(
         }
         return {
           ok: false,
-          error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started in ${nonWorkspace.place} (${nonWorkspace.dir}), which is not a workspace. Pass the active workspace root explicitly in 'cwd'.`,
+          error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started in ${nonWorkspace.place} (${nonWorkspace.dir}), which is not a workspace. ${formatCwdGuidance(toolName, "omitted")}`,
         };
       }
       return {
@@ -740,14 +761,14 @@ export function createAgyFastServer(
       if (pluginFallbackDir) {
         return {
           ok: false,
-          error: `Error: 'cwd' must be an absolute workspace path because this host did not report a workspace root via MCP roots/list and the MCP server started inside the plugin directory (${pluginFallbackDir}). Received relative cwd: ${JSON.stringify(rawCwd)}.`,
+          error: `Error: 'cwd' must be an absolute workspace path because this host did not report a workspace root via MCP roots/list and the MCP server started inside the plugin directory (${pluginFallbackDir}). Received relative cwd: ${JSON.stringify(rawCwd)}. ${formatCwdGuidance(toolName, "relative")}`,
         };
       }
       const nonWorkspace = detectNonWorkspaceCwd(env, getProcessCwd());
       if (nonWorkspace) {
         return {
           ok: false,
-          error: `Error: 'cwd' must be an absolute workspace path because this host did not report a workspace root via MCP roots/list and the MCP server started in ${nonWorkspace.place} (${nonWorkspace.dir}), which is not a workspace. Received relative cwd: ${JSON.stringify(rawCwd)}.`,
+          error: `Error: 'cwd' must be an absolute workspace path because this host did not report a workspace root via MCP roots/list and the MCP server started in ${nonWorkspace.place} (${nonWorkspace.dir}), which is not a workspace. Received relative cwd: ${JSON.stringify(rawCwd)}. ${formatCwdGuidance(toolName, "relative")}`,
         };
       }
       const resolvedRelative = path.resolve(getProcessCwd(), rawCwd);
@@ -864,11 +885,11 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Pack ALL queries (multi-repo/dir too) into 1 call via per-query abs path (never parallel batch_search by cwd): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git. Abs cwd if no roots/list; glob/fileType filter; maxDepth (1=top); noIgnore skips gitignore; multiline spans lines. Defaults: content, caseSensitive=true, contextLines=0, maxChars=8500 (8800B max); glob sortBy=path.",
+        "Pack ALL queries (multi-repo/dir) in 1 call via per-query abs path (never parallel batch_search): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git; exclude globs; noIgnore still skips .git/node_modules unless targeted.",
       inputSchema: {
         type: "object",
         properties: {
-          cwd: { type: "string" },
+          cwd: { type: "string", description: CWD_SCHEMA_DESCRIPTION },
           queries: {
             type: "array",
             minItems: 1,
@@ -883,6 +904,7 @@ export function createAgyFastServer(
                 pattern: { type: "string" },
                 path: { type: "string" },
                 glob: { type: "string" },
+                exclude: { type: "array", items: { type: "string" } },
                 multiline: { type: "boolean" },
                 outputMode: {
                   type: "string",
@@ -924,7 +946,7 @@ export function createAgyFastServer(
       inputSchema: {
         type: "object",
         properties: {
-          cwd: { type: "string" },
+          cwd: { type: "string", description: CWD_SCHEMA_DESCRIPTION },
           outlines: {
             type: "array",
             maxItems: 40,
@@ -973,7 +995,7 @@ export function createAgyFastServer(
       inputSchema: {
         type: "object",
         properties: {
-          cwd: { type: "string" },
+          cwd: { type: "string", description: CWD_SCHEMA_DESCRIPTION },
           paths: {
             type: "array",
             minItems: 1,
@@ -994,11 +1016,11 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "run_checks",
       description:
-        `Batch >=2 independent non-interactive shell commands concurrently (1 short cmd: run_command). Windows auto-routes .ps1/PowerShell syntax; shell overrides (auto|powershell|pwsh|cmd). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps stdout. concurrency=4, timeoutSec=120, shared ${MCP_CALL_BUDGET_SEC}s budget (unstarted cmds marked not run). Abs cwd if no roots/list; command.cwd overrides; name is label. maxChars=8000 (8800B max).`,
+        `Batch ANY >=2 independent commands (NEVER parallel run_command) OR 1 noisy command (>10 KB); keep 1 short low-output command (<120s) and >150s/long jobs on run_command. Windows auto-routes .ps1/PowerShell; shell overrides. outputMode 'compact' (default): 1-line pass summary + failures; 'full': stdout. concurrency=4, timeoutSec=120, ${MCP_CALL_BUDGET_SEC}s shared budget. maxChars=8000 (8800B max).`,
       inputSchema: {
         type: "object",
         properties: {
-          cwd: { type: "string" },
+          cwd: { type: "string", description: CWD_SCHEMA_DESCRIPTION },
           commands: {
             type: "array",
             minItems: 1,

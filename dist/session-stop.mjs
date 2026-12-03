@@ -611,6 +611,15 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   ".svelte-kit",
   ".cache",
   ".turbo",
+  ".pnpm-store",
+  ".yarn",
+  ".bun",
+  ".wrangler",
+  ".vercel",
+  ".parcel-cache",
+  ".expo",
+  ".astro",
+  ".terraform",
   "coverage",
   "__pycache__",
   ".venv",
@@ -904,7 +913,7 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
 // src/utils/stop-analyzer.ts
 import { promises as fs4 } from "node:fs";
 var EAGER_AGY_FAST_RE = /^mcp_agy-fast(?:_[a-z0-9-]+)*_(batch_search|apply_edits|read_slices|quick_outline|run_checks)$/i;
-var ARTIFACT_BRAIN_RE = /(?:^|\/)\.gemini\/antigravity\/brain\/[^/]+\/+(.+)$/i;
+var ARTIFACT_BRAIN_RE = /(?:^|\/)\.gemini\/antigravity(?:-(?:cli|ide))?\/brain\/[^/]+\/+(.+)$/i;
 var SCRATCH_SEGMENT_RE = /(?:^|\/)scratch(?:\/|$)/i;
 var RUN_CHECKS_BUDGET_SEC = 150;
 function unwrapTranscriptArgString(raw) {
@@ -928,8 +937,27 @@ function parseTranscriptNumber(raw) {
   const num = Number(unwrapped);
   return Number.isFinite(num) ? num : null;
 }
+function isTruthyTranscriptFlag(raw) {
+  return raw === true || unwrapTranscriptArgString(raw).toLowerCase() === "true";
+}
 function isDaemonRunCommand(tc) {
-  return tc.args?.IsDaemon === true || tc.args?.isDaemon === true || unwrapTranscriptArgString(tc.args?.IsDaemon ?? tc.args?.isDaemon).toLowerCase() === "true";
+  return isTruthyTranscriptFlag(tc.args?.IsDaemon ?? tc.args?.isDaemon);
+}
+function isSwarmAddMissingCli(tc) {
+  const args = tc.args;
+  if (!args || typeof args !== "object") return false;
+  const action = unwrapTranscriptArgString(args.action ?? args.Action).toLowerCase();
+  if (action !== "add") return false;
+  const name = unwrapTranscriptArgString(args.name ?? args.Name).toLowerCase();
+  if (name === "monitor" || name === "narrator") return false;
+  const brief = unwrapTranscriptArgString(args.brief ?? args.Brief);
+  if (!brief) return false;
+  return !/(?:^|\s)--cli(?:\s|$)|\bagy-fast-mcp\b/i.test(brief);
+}
+function isDefineSubagentMissingMcp(tc) {
+  const args = tc.args;
+  if (!args || typeof args !== "object") return false;
+  return !isTruthyTranscriptFlag(args.EnableMCPTools ?? args.enableMCPTools);
 }
 function isNonBatchableRunCommand(tc) {
   if (isDaemonRunCommand(tc)) return true;
@@ -971,6 +999,13 @@ function isArtifactToolCall(tc) {
   if (!match) return false;
   const relativeUnderBrainId = match[1] ?? "";
   return !SCRATCH_SEGMENT_RE.test(relativeUnderBrainId);
+}
+function isNonBatchableEditCall(rawName, tc) {
+  if (isArtifactToolCall(tc)) return true;
+  if (rawName === "write_file" && isTruthyTranscriptFlag(tc.args?.Append ?? tc.args?.append)) {
+    return true;
+  }
+  return false;
 }
 function normalizePathForContainment(rawPath) {
   let normalized = rawPath.trim().replace(/\\/g, "/").replace(/\/+$/, "");
@@ -1151,7 +1186,7 @@ function analyzeTranscriptLines(rawText, options) {
       for (const tc of step.calls) {
         const rawName = typeof tc.name === "string" ? tc.name.trim() : "";
         if (rawName === "edit_file" || rawName === "write_file") {
-          if (!step.isFailed && !isArtifactToolCall(tc)) {
+          if (!step.isFailed && !isNonBatchableEditCall(rawName, tc)) {
             stepEdits++;
           }
         } else if (rawName === "run_command") {
@@ -1159,6 +1194,32 @@ function analyzeTranscriptLines(rawText, options) {
           if (!step.isFailed && !isNonBatchableRunCommand(tc)) {
             stepCommands++;
           }
+        } else if (rawName === "swarm" && !step.isFailed && isSwarmAddMissingCli(tc)) {
+          pushOnce({
+            signature: "bypass:swarm-missing-cli",
+            category: "bypass",
+            severity: "medium",
+            title: "Swarm worker brief omitted agy-fast --cli",
+            summary: "Coordinator called swarm(action='add') without agy-fast --cli instructions in brief; swarm workers lack MCP/rules.",
+            suggestedAction: "Include the Rule 6 --cli / agy-fast-mcp snippet in every swarm add brief.",
+            workspace: options.workspaceDir,
+            sessionId: options.sessionId,
+            tool: "swarm",
+            detail: "swarm add brief lacked --cli or agy-fast-mcp"
+          });
+        } else if (rawName === "define_subagent" && !step.isFailed && isDefineSubagentMissingMcp(tc)) {
+          pushOnce({
+            signature: "bypass:subagent-missing-mcp",
+            category: "bypass",
+            severity: "medium",
+            title: "define_subagent omitted EnableMCPTools: true",
+            summary: "Custom subagent defined without EnableMCPTools: true cannot access agy-fast MCP tools.",
+            suggestedAction: "Set EnableMCPTools: true when calling define_subagent for coding/research agents.",
+            workspace: options.workspaceDir,
+            sessionId: options.sessionId,
+            tool: "define_subagent",
+            detail: "define_subagent missing EnableMCPTools: true"
+          });
         }
         const agyTool = resolveAgyFastCanonicalTool(tc);
         if (agyTool) {

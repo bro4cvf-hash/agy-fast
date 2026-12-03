@@ -5,7 +5,11 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { runAgyFastCli, shouldCliExitNonZero } from "../src/cli-runner.js";
+import {
+  parseBatchSearchCliArgs,
+  runAgyFastCli,
+  shouldCliExitNonZero,
+} from "../src/cli-runner.js";
 
 const MCP_SERVER_SCRIPT = path.resolve(process.cwd(), "dist", "mcp-server.mjs");
 
@@ -703,5 +707,60 @@ describe("agy-fast --cli direct runner", () => {
     assert.equal(unknownSlice.code, 1);
     assert.match(unknownSlice.stderr, /Unknown option '--definitely-unknown' for 'read_slices'\. Valid flags:/);
     assert.doesNotMatch(unknownSlice.stderr, /Pass .* instead|Use --outline/);
+  });
+
+  it("parses repeatable --exclude flags with per-query scoping and trailing inheritance on --cli search", async () => {
+    // 1. Preceding repeatable --exclude scopes only to the next query; trailing --exclude applies to remaining queries
+    const scoped = parseBatchSearchCliArgs([
+      "--exclude",
+      "dist/**",
+      "--exclude=*.log",
+      "--text",
+      "alpha",
+      "--text",
+      "beta",
+      "--exclude",
+      "vendor/**",
+    ]);
+    assert.equal(scoped.queries.length, 2);
+    assert.deepEqual(scoped.queries[0], {
+      type: "text",
+      pattern: "alpha",
+      exclude: ["dist/**", "*.log"],
+    });
+    assert.deepEqual(scoped.queries[1], {
+      type: "text",
+      pattern: "beta",
+      exclude: ["vendor/**"],
+    });
+
+    // 2. Trailing --exclude applies to all queries lacking a scoped --exclude (including positional queries)
+    const trailing = parseBatchSearchCliArgs([
+      "--text",
+      "first",
+      "second",
+      "--exclude",
+      "coverage/**",
+      "--exclude",
+      "*.snap",
+    ]);
+    assert.equal(trailing.queries.length, 2);
+    assert.deepEqual(trailing.queries[0]?.exclude, ["coverage/**", "*.snap"]);
+    assert.deepEqual(trailing.queries[1]?.exclude, ["coverage/**", "*.snap"]);
+
+    // 3. In-process --cli search accepts --exclude without CLI validation error
+    const out = new PassThrough();
+    const err = new PassThrough();
+    const stdin = Object.assign(new PassThrough(), { isTTY: true });
+    let stdout = "";
+    let stderr = "";
+    out.on("data", (d) => (stdout += d.toString("utf8")));
+    err.on("data", (d) => (stderr += d.toString("utf8")));
+    const code = await runAgyFastCli(
+      ["search", "--exclude", "dist/**", "--text", "multiply"],
+      { cwd: tmpDir, stdin, stdout: out, stderr: err },
+    );
+    assert.equal(code, 0, stderr);
+    assert.match(stdout, /src\/math\.ts/);
   });
 });

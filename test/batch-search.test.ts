@@ -10,6 +10,7 @@ import {
   validateReadonlyGitArgs,
 } from "../src/tools/batch-search.js";
 import { globToRegExp, resolvePath, walkFiles } from "../src/utils/fs-utils.js";
+import { isRipgrepAvailable } from "../src/utils/exec-utils.js";
 
 describe("batch_search", () => {
   let tmpDir: string;
@@ -35,7 +36,7 @@ describe("batch_search", () => {
         assert.match(sections[0]!, /a\.ts: 75 matching lines/);
         assert.match(sections[0]!, /truncated; showing 1 files/);
         assert.equal(sections[1]!.split("\n").at(-1), "b.tsx");
-        assert.match(sections[2]!, /\(no matches\)/);
+        assert.match(sections[2]!, /Skipped c\.py: does not match fileType 'TypeScript'/);
         assert.match(sections[3]!, /\(no matches\)/);
       } finally {
         await fs.rm(cwd, { recursive: true, force: true });
@@ -613,10 +614,10 @@ describe("batch_search", () => {
         assert.ok(sections[0]!.includes("  1: foo 1\n  2- foo 2\n  3- bar 3"), sections[0]);
         assert.ok(sections[1]!.includes("  2: alpha\n  3: beta\n  4- gamma\n  5- post1"), sections[1]);
         assert.match(sections[2]!, /dash_file_hit/);
-        assert.match(sections[3]!, /\(no matches\)/);
+        assert.match(sections[3]!, /Skipped adj\.txt: does not match glob '\*\.ts'/);
         assert.match(sections[4]!, /1: foo 1/);
-        assert.match(sections[5]!, /\(no matches\)/);
-        assert.match(sections[6]!, /\(no matches\)/);
+        assert.match(sections[5]!, /Skipped adj\.txt: does not match glob '!\*\.txt'/);
+        assert.match(sections[6]!, /Skipped bin\.dat: binary file \(detected NUL bytes\)/);
         assert.match(sections[7]!, /1: alpha/);
       }
     } finally {
@@ -2073,6 +2074,427 @@ describe("batch_search", () => {
       assert.match(missingRes.text, /Error: cwd does not exist:/);
     } finally {
       await fs.rm(fileCwdDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps node_modules and .git excluded under noIgnore: true unless explicitly targeted, while finding gitignored .opencode skills", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-noignore-nm-"));
+    try {
+      execFileSync("git", ["init", "-q"], { cwd: dir });
+      await fs.writeFile(path.join(dir, ".gitignore"), ".opencode/\nnode_modules/\n", "utf8");
+      await fs.mkdir(path.join(dir, ".opencode", "skills", "review"), { recursive: true });
+      await fs.mkdir(path.join(dir, ".opencode", "node_modules", "@ai-sdk", "provider"), { recursive: true });
+      await fs.mkdir(path.join(dir, "node_modules", "dep"), { recursive: true });
+
+      await fs.writeFile(
+        path.join(dir, ".opencode", "skills", "review", "SKILL.md"),
+        "# Review Skill\nOPENCODE_SKILL_NEEDLE\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(dir, ".opencode", "node_modules", "@ai-sdk", "provider", "index.js"),
+        "export const x = 'OPENCODE_SKILL_NEEDLE';\n",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(dir, "node_modules", "dep", "index.js"),
+        "export const y = 'OPENCODE_SKILL_NEEDLE';\n",
+        "utf8",
+      );
+
+      // 1. noIgnore: true skips .git and node_modules (both root and nested .opencode/node_modules)
+      //    while finding gitignored .opencode/skills/*/SKILL.md across glob, fuzzy, and text (rg + Node).
+      for (const forceNodeFallback of [false, true]) {
+        const res = await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [
+              { type: "glob", pattern: "*", path: ".opencode", noIgnore: true },
+              { type: "glob", pattern: ".opencode/skills/*/SKILL.md", noIgnore: true },
+              { type: "fuzzy", pattern: "SKILL.md", path: ".opencode", noIgnore: true },
+              { type: "fuzzy", pattern: ".opencode/skills/SKILL", noIgnore: true },
+              { type: "text", pattern: "OPENCODE_SKILL_NEEDLE", path: ".opencode", noIgnore: true },
+              { type: "text", pattern: "OPENCODE_SKILL_NEEDLE", glob: ".opencode/**", noIgnore: true },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(res.isError, false, res.text);
+        const sections = res.text.split("\n\n");
+        assert.equal(sections.length, 6);
+        for (const sec of sections) {
+          assert.match(sec, /\.opencode\/skills\/review\/SKILL\.md/);
+          assert.doesNotMatch(sec, /node_modules/);
+          assert.doesNotMatch(sec, /\.git\//);
+        }
+      }
+
+      // 2. Explicit targeting of node_modules via path or glob/pattern finds files under noIgnore: true
+      for (const forceNodeFallback of [false, true]) {
+        const targetedRes = await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [
+              { type: "glob", pattern: "**/*.js", path: "node_modules", noIgnore: true },
+              { type: "glob", pattern: "node_modules/**/*.js", noIgnore: true },
+              { type: "fuzzy", pattern: "index", path: "node_modules", noIgnore: true },
+              { type: "text", pattern: "OPENCODE_SKILL_NEEDLE", path: "node_modules", noIgnore: true },
+              { type: "text", pattern: "OPENCODE_SKILL_NEEDLE", glob: "node_modules/**/*.js", noIgnore: true },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(targetedRes.isError, false, targetedRes.text);
+        for (const sec of targetedRes.text.split("\n\n")) {
+          assert.match(sec, /node_modules\/dep\/index\.js/);
+        }
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports exclude across text, regex, glob, and fuzzy, prunes directories before readdir, and validates exclude", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-exclude-"));
+    try {
+      await fs.mkdir(path.join(dir, "src", "generated"), { recursive: true });
+      await fs.mkdir(path.join(dir, "src", "api"), { recursive: true });
+      await fs.mkdir(path.join(dir, ".opencode", "cache"), { recursive: true });
+      await fs.mkdir(path.join(dir, "packages", "web", "custom_dist"), { recursive: true });
+
+      await fs.writeFile(path.join(dir, "src", "api", "app.ts"), "export const EXCL_NEEDLE = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, "src", "api", "app.test.ts"), "export const EXCL_NEEDLE = 2;\n", "utf8");
+      await fs.writeFile(path.join(dir, "src", "generated", "gen.ts"), "export const EXCL_NEEDLE = 3;\n", "utf8");
+      await fs.writeFile(path.join(dir, ".opencode", "cache", "cached.ts"), "export const EXCL_NEEDLE = 4;\n", "utf8");
+      await fs.writeFile(path.join(dir, "packages", "web", "custom_dist", "bundle.ts"), "export const EXCL_NEEDLE = 5;\n", "utf8");
+      await fs.writeFile(path.join(dir, "yarn.lock"), "EXCL_NEEDLE\n", "utf8");
+
+      const commonExcludes = [
+        "./src/generated/",
+        ".\\.opencode\\cache\\",
+        "**/custom_dist/**",
+        "*.lock",
+        "**/*.test.ts",
+      ];
+
+      for (const forceNodeFallback of [false, true]) {
+        const res = await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [
+              { type: "text", pattern: "EXCL_NEEDLE", exclude: commonExcludes },
+              { type: "regex", pattern: "EXCL_NEEDLE\\s*=\\s*\\d+", exclude: commonExcludes },
+              // exclude overrides positive query.glob
+              { type: "text", pattern: "EXCL_NEEDLE", glob: "*.ts", exclude: ["**/*.test.ts", "src/generated/**", "**/custom_dist/**"] },
+              // exclude relative to query.path AND relative to cwd
+              { type: "text", pattern: "EXCL_NEEDLE", path: "src", exclude: ["generated/**"] },
+              { type: "text", pattern: "EXCL_NEEDLE", path: "src", exclude: ["src/generated/**"] },
+              // single-file target excluded
+              { type: "text", pattern: "EXCL_NEEDLE", path: "yarn.lock", exclude: ["*.lock"] },
+              // stringified JSON array
+              { type: "glob", pattern: "**/*", exclude: JSON.stringify(commonExcludes) as unknown as string[] },
+              { type: "fuzzy", pattern: "app", exclude: commonExcludes },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(res.isError, false, res.text);
+        const sections = res.text.split("\n\n");
+        assert.equal(sections.length, 8);
+
+        for (const idx of [0, 2, 6, 7]) {
+          assert.match(sections[idx]!, /src\/api\/app\.ts/);
+          assert.doesNotMatch(sections[idx]!, /app\.test\.ts/);
+          assert.doesNotMatch(sections[idx]!, /generated/);
+          assert.doesNotMatch(sections[idx]!, /custom_dist/);
+          assert.doesNotMatch(sections[idx]!, /yarn\.lock/);
+          assert.doesNotMatch(sections[idx]!, /cache/);
+        }
+        assert.match(sections[1]!, /src\/api\/app\.ts/);
+        assert.doesNotMatch(sections[1]!, /app\.test\.ts/);
+        assert.doesNotMatch(sections[1]!, /generated/);
+
+        for (const idx of [3, 4]) {
+          assert.match(sections[idx]!, /src\/api\/app\.ts/);
+          assert.doesNotMatch(sections[idx]!, /generated/);
+        }
+        assert.match(sections[5]!, /Skipped yarn\.lock: matched exclude pattern/);
+      }
+
+      // Verify dirFilter skips excluded subtrees before calling fs.readdir
+      const origReaddir = fs.readdir as (...args: unknown[]) => Promise<unknown>;
+      const visited: string[] = [];
+      (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = async (
+        ...args: unknown[]
+      ) => {
+        visited.push(String(args[0]).replace(/\\/g, "/"));
+        return await origReaddir(...args);
+      };
+      try {
+        const pruneRes = await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [
+              {
+                type: "glob",
+                pattern: "**/*.ts",
+                exclude: ["src/generated/**", "**/custom_dist/**"],
+              },
+            ],
+          },
+        );
+        assert.equal(pruneRes.isError, false);
+        assert.match(pruneRes.text, /src\/api\/app\.ts/);
+        assert.equal(visited.some((p) => p.includes("/generated")), false);
+        assert.equal(visited.some((p) => p.includes("/custom_dist")), false);
+      } finally {
+        (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = origReaddir;
+      }
+
+      // Validation errors on bad exclude
+      const badRes = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "text", pattern: "EXCL_NEEDLE", exclude: "*.lock" as unknown as string[] },
+          { type: "glob", pattern: "*", exclude: [123] as unknown as string[] },
+          { type: "fuzzy", pattern: "app", exclude: true as unknown as string[] },
+        ],
+      });
+      assert.equal(badRes.isError, false);
+      for (const sec of badRes.text.split("\n\n")) {
+        assert.match(sec, /ERROR: 'exclude' must be an array of glob strings\./);
+        assert.match(sec, /Example: \{"queries":/);
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("executes runGlobQuery fallback in a single walkFiles traversal", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-glob-singlewalk-"));
+    try {
+      await fs.mkdir(path.join(dir, "proxy"), { recursive: true });
+      await fs.mkdir(path.join(dir, "scripts"), { recursive: true });
+      await fs.writeFile(path.join(dir, "proxy", "network.ts"), "export {};\n", "utf8");
+      await fs.writeFile(path.join(dir, "scripts", "live-smoke.ts"), "export {};\n", "utf8");
+
+      const origReaddir = fs.readdir as (...args: unknown[]) => Promise<unknown>;
+      let readdirCalls = 0;
+      (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = async (
+        ...args: unknown[]
+      ) => {
+        readdirCalls++;
+        return await origReaddir(...args);
+      };
+      try {
+        // 3 dirs total (root, proxy, scripts) -> single walk uses exactly 3 readdir calls (not 6)
+        const bareRes = await runBatchSearch({
+          cwd: dir,
+          queries: [{ type: "glob", pattern: "proxy" }],
+        });
+        assert.equal(bareRes.isError, false);
+        assert.match(bareRes.text, /proxy\/network\.ts/);
+        assert.match(bareRes.text, /showing case-insensitive path matches for "\*proxy\*"/);
+        assert.equal(readdirCalls, 3);
+
+        readdirCalls = 0;
+        const altRes = await runBatchSearch({
+          cwd: dir,
+          queries: [{ type: "glob", pattern: "smoke|missing" }],
+        });
+        assert.equal(altRes.isError, false);
+        assert.match(altRes.text, /scripts\/live-smoke\.ts/);
+        assert.match(altRes.text, /auto-expanded regex '\|'/);
+        assert.equal(readdirCalls, 3);
+      } finally {
+        (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = origReaddir;
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("warns instead of returning '(no matches)' when an explicit single-file target is skipped (size > 2 MiB, binary, exclude, glob, fileType)", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-skip-warn-"));
+    try {
+      const largeContent = `${"00:00:01,000 --> 00:00:02,000\nLARGE_SRT_TIMESTAMP\n\n".repeat(42_000)}`;
+      assert.ok(Buffer.byteLength(largeContent, "utf8") > 2 * 1024 * 1024);
+      await fs.writeFile(path.join(dir, "video.en.srt"), largeContent, "utf8");
+
+      const slightlyOverLimit = Buffer.alloc(2 * 1024 * 1024 + 512, "a");
+      await fs.writeFile(path.join(dir, "edge.txt"), slightlyOverLimit);
+
+      await fs.writeFile(
+        path.join(dir, "binary.dat"),
+        Buffer.from("BIN_NEEDLE\x00\xff\xfe\n"),
+      );
+      await fs.writeFile(path.join(dir, "script.py"), "PY_NEEDLE = 1\n", "utf8");
+      await fs.writeFile(path.join(dir, "yarn.lock"), "LOCK_NEEDLE\n", "utf8");
+
+      for (const forceNodeFallback of [false, true]) {
+        const res = await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [
+              { type: "text", pattern: "LARGE_SRT_TIMESTAMP", path: "video.en.srt" },
+              { type: "text", pattern: "LARGE_SRT_TIMESTAMP", path: "video.en.srt", noIgnore: true, outputMode: "count" },
+              { type: "text", pattern: "LARGE_SRT_TIMESTAMP", path: "video.en.srt", outputMode: "files_with_matches" },
+              { type: "text", pattern: "aaa", path: "edge.txt" },
+              { type: "text", pattern: "BIN_NEEDLE", path: "binary.dat" },
+              { type: "regex", pattern: "PY_NEEDLE", path: "script.py", fileType: "ts" },
+              { type: "text", pattern: "PY_NEEDLE", path: "script.py", glob: "*.ts" },
+              { type: "text", pattern: "LOCK_NEEDLE", path: "yarn.lock", exclude: ["*.lock"] },
+              { type: "glob", pattern: "*.lock", path: "yarn.lock", exclude: ["*.lock"] },
+              { type: "fuzzy", pattern: "yarn", path: "yarn.lock", exclude: ["*.lock"] },
+              { type: "fuzzy", pattern: "script", path: "script.py", fileType: "ts" },
+            ],
+          },
+          { forceNodeFallback },
+        );
+        assert.equal(res.isError, false, res.text);
+        const sections = res.text.split("\n\n");
+        assert.equal(sections.length, 11);
+
+        for (const idx of [0, 1, 2]) {
+          assert.doesNotMatch(sections[idx]!, /\(no matches\)/);
+          assert.match(sections[idx]!, /Skipped video\.en\.srt: exceeds 2\.0 MiB file-size limit/);
+          assert.match(sections[idx]!, /max 2\.0 MiB/);
+          assert.match(sections[idx]!, /read_file\(StartLine, EndLine\)/);
+        }
+        assert.match(sections[3]!, /Skipped edge\.txt: exceeds 2\.0 MiB file-size limit \(2,097,664 bytes; max 2\.0 MiB\)/);
+        assert.match(sections[4]!, /Skipped binary\.dat: binary file \(detected NUL bytes\)/);
+        assert.match(sections[5]!, /Skipped script\.py: does not match fileType 'ts'/);
+        assert.match(sections[6]!, /Skipped script\.py: does not match glob '\*\.ts'/);
+        assert.match(sections[7]!, /Skipped yarn\.lock: matched exclude pattern/);
+        assert.match(sections[8]!, /Skipped yarn\.lock: matched exclude pattern/);
+        assert.match(sections[9]!, /Skipped yarn\.lock: matched exclude pattern/);
+        assert.match(sections[10]!, /Skipped script\.py: does not match fileType 'ts'/);
+      }
+
+      // Directory search in Node fallback also notes skipped > 2 MiB files when 0 matches occur
+      const largeOnlyDir = path.join(dir, "large-only");
+      await fs.mkdir(largeOnlyDir, { recursive: true });
+      await fs.writeFile(path.join(largeOnlyDir, "huge.srt"), largeContent, "utf8");
+      const dirFallbackRes = await runBatchSearch(
+        {
+          cwd: largeOnlyDir,
+          queries: [{ type: "text", pattern: "LARGE_SRT_TIMESTAMP" }],
+        },
+        { forceNodeFallback: true },
+      );
+      assert.equal(dirFallbackRes.isError, false);
+      assert.match(dirFallbackRes.text, /skipped 1 file\(s\) > 2\.0 MiB, e\.g\. huge\.srt/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prunes prefixed glob directories and noise dirs before readdir and accelerates fuzzy via rg --files", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-perf-prune-"));
+    try {
+      await fs.mkdir(path.join(dir, "src", "api", "nested"), { recursive: true });
+      await fs.mkdir(path.join(dir, "src", "components"), { recursive: true });
+      await fs.mkdir(path.join(dir, "public", "assets"), { recursive: true });
+      await fs.mkdir(path.join(dir, "docs", "guides"), { recursive: true });
+      await fs.mkdir(path.join(dir, ".output", "server"), { recursive: true });
+      await fs.mkdir(path.join(dir, "playwright-report", "data"), { recursive: true });
+
+      await fs.writeFile(path.join(dir, "src", "api", "routes.ts"), "export const API_HIT = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, "src", "api", "nested", "deep.ts"), "export const DEEP_HIT = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, "src", "components", "button.ts"), "export const BTN = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, "public", "assets", "logo.ts"), "export const LOGO = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, "docs", "guides", "intro.ts"), "export const INTRO = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, ".output", "server", "chunk.ts"), "export const OUT = 1;\n", "utf8");
+      await fs.writeFile(path.join(dir, "playwright-report", "data", "report.ts"), "export const REP = 1;\n", "utf8");
+
+      const origReaddir = fs.readdir as (...args: unknown[]) => Promise<unknown>;
+      const visited: string[] = [];
+      (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = async (
+        ...args: unknown[]
+      ) => {
+        visited.push(String(args[0]).replace(/\\/g, "/"));
+        return await origReaddir(...args);
+      };
+      try {
+        // 1. Prefixed glob `src/api/*.ts` only enters root -> src -> src/api (skips nested, components, public, docs, .output, playwright-report)
+        const globRes = await runBatchSearch({
+          cwd: dir,
+          queries: [
+            { type: "glob", pattern: "src/api/*.ts" },
+            { type: "glob", pattern: "**/*.ts" },
+          ],
+        });
+        assert.equal(globRes.isError, false, globRes.text);
+        const [prefixedSec, allSec] = globRes.text.split("\n\n");
+        assert.match(prefixedSec!, /src\/api\/routes\.ts/);
+        assert.doesNotMatch(prefixedSec!, /deep\.ts|button\.ts|logo\.ts|intro\.ts|chunk\.ts|report\.ts/);
+        assert.match(allSec!, /src\/api\/routes\.ts/);
+        assert.doesNotMatch(allSec!, /chunk\.ts|report\.ts/);
+        assert.equal(visited.some((p) => p.includes("/.output")), false);
+        assert.equal(visited.some((p) => p.includes("/playwright-report")), false);
+
+        // Check exact readdir pruning on single prefixed glob
+        visited.length = 0;
+        const singlePrefixed = await runBatchSearch({
+          cwd: dir,
+          queries: [{ type: "glob", pattern: "src/api/*.ts" }],
+        });
+        assert.equal(singlePrefixed.isError, false);
+        assert.equal(visited.some((p) => p.includes("/public")), false);
+        assert.equal(visited.some((p) => p.includes("/docs")), false);
+        assert.equal(visited.some((p) => p.includes("/components")), false);
+        assert.equal(visited.some((p) => p.includes("/nested")), false);
+
+        // 2. Node fallback text search with prefixed glob also prunes unrelated directories
+        visited.length = 0;
+        const nodePrefixed = await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [{ type: "text", pattern: "API_HIT", glob: "src/api/*.ts" }],
+          },
+          { forceNodeFallback: true },
+        );
+        assert.equal(nodePrefixed.isError, false);
+        assert.match(nodePrefixed.text, /src\/api\/routes\.ts/);
+        assert.equal(visited.some((p) => p.includes("/public")), false);
+        assert.equal(visited.some((p) => p.includes("/docs")), false);
+        assert.equal(visited.some((p) => p.includes("/components")), false);
+        assert.equal(visited.some((p) => p.includes("/nested")), false);
+
+        // 3. Fuzzy search uses rg --files when available (0 fs.readdir calls) and matches Node fallback output
+        visited.length = 0;
+        const fuzzyRg = await runBatchSearch({
+          cwd: dir,
+          queries: [{ type: "fuzzy", pattern: "routes", fileType: "ts" }],
+        });
+        assert.equal(fuzzyRg.isError, false);
+        assert.match(fuzzyRg.text, /src\/api\/routes\.ts/);
+        if (await isRipgrepAvailable()) {
+          assert.equal(visited.length, 0);
+        }
+
+        const fuzzyNode = await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [{ type: "fuzzy", pattern: "routes", fileType: "ts" }],
+          },
+          { forceNodeFallback: true },
+        );
+        assert.equal(fuzzyNode.text, fuzzyRg.text);
+      } finally {
+        (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = origReaddir;
+      }
+
+      // 4. Batched >6 queries executes cleanly in order under bounded concurrency
+      const multiQueries = Array.from({ length: 8 }, (_, i) => ({
+        type: (i % 2 === 0 ? "text" : "fuzzy") as "text" | "fuzzy",
+        pattern: i % 2 === 0 ? "API_HIT" : "routes",
+      }));
+      const multiRes = await runBatchSearch({ cwd: dir, queries: multiQueries });
+      assert.equal(multiRes.isError, false);
+      assert.equal(multiRes.text.split("\n\n").length, 8);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
     }
   });
 });

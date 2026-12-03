@@ -510,10 +510,13 @@ function classifyToolObservation(
 
   if (
     call.tool === "run_checks" &&
+    !call.result?.isError &&
     Array.isArray(call.rawArgs.commands) &&
     call.rawArgs.commands.length === 1 &&
     call.durationMs < 2000 &&
-    text.length < 4000
+    text.length < 4000 &&
+    !hasExplicitRunChecksShellOverride(call.rawArgs) &&
+    !/Full output saved:|\btruncated\b|## \[(?:FAIL|TIMEOUT|ERROR)\b/i.test(text)
   ) {
     events.push({
       signature: "mcp:run_checks:batch-one",
@@ -532,6 +535,20 @@ function classifyToolObservation(
   }
 
   return events;
+}
+
+function hasExplicitRunChecksShellOverride(rawArgs: Record<string, unknown>): boolean {
+  const topShell =
+    typeof rawArgs.shell === "string" ? rawArgs.shell.trim().toLowerCase() : "";
+  if (topShell && topShell !== "auto") return true;
+  if (!Array.isArray(rawArgs.commands)) return false;
+  return rawArgs.commands.some((cmd) => {
+    if (!cmd || typeof cmd !== "object" || Array.isArray(cmd)) return false;
+    const rawShell = (cmd as Record<string, unknown>).shell;
+    if (typeof rawShell !== "string") return false;
+    const normalized = rawShell.trim().toLowerCase();
+    return Boolean(normalized && normalized !== "auto");
+  });
 }
 
 export function createMcpTelemetryObserver(options?: {

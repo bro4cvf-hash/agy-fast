@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -821,18 +822,114 @@ function hasCommandPositionPs1Script(command: string): boolean {
   return false;
 }
 
+function skipQuotedSpan(command: string, start: number): number {
+  const quote = command[start];
+  let i = start + 1;
+  while (i < command.length) {
+    const ch = command[i]!;
+    const next = command[i + 1];
+    if (quote === "'") {
+      if (ch === "'") {
+        if (next === "'") {
+          i += 2;
+          continue;
+        }
+        return i;
+      }
+      i++;
+      continue;
+    }
+    if ((ch === "\\" || ch === "`") && (next === ch || next === '"')) {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      if (next === '"') {
+        i += 2;
+        continue;
+      }
+      return i;
+    }
+    i++;
+  }
+  return command.length - 1;
+}
+
 /**
- * Detects whether a Windows command uses PowerShell syntax (`$env:VAR`, automatic
- * variables, subexpressions, PascalCase `Verb-Noun` cmdlets, `.ps1` scripts in
- * command position, or unquoted `; ` statement chaining outside cmd.exe /
- * PowerShell 5.1-incompatible constructs) so cross-platform/cmd commands keep
- * fast `cmd.exe` execution without altering quoting behavior.
+ * Detects PowerShell's call operator `&` at statement/expression start
+ * (e.g. `& "C:\tool.exe"`, `& 'tool.ps1'`, `& $var`, `echo hi; & "tool.exe"`,
+ * `echo hi | & "tool.exe"`) while ignoring `cmd.exe` binary `&` separators
+ * (`echo a & echo b`), `&&`, redirections (`2>&1`), and quoted `&`.
+ */
+function hasPowerShellCallOperator(command: string): boolean {
+  let atStatementStart = true;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (ch === "'" || ch === '"') {
+      i = skipQuotedSpan(command, i);
+      atStatementStart = false;
+      continue;
+    }
+    if (
+      ch === ";" ||
+      ch === "|" ||
+      ch === "(" ||
+      ch === "{" ||
+      ch === "\r" ||
+      ch === "\n"
+    ) {
+      atStatementStart = true;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      continue;
+    }
+    if (ch === "&") {
+      if (command[i + 1] === "&") {
+        i++;
+        atStatementStart = true;
+        continue;
+      }
+      const prev = i > 0 ? command[i - 1] : "";
+      if (atStatementStart && prev !== ">") {
+        let j = i + 1;
+        while (j < command.length && (command[j] === " " || command[j] === "\t")) {
+          j++;
+        }
+        if (j < command.length && !/[;|&)}\r\n]/.test(command[j]!)) {
+          return true;
+        }
+      }
+      atStatementStart = false;
+      continue;
+    }
+    atStatementStart = false;
+  }
+
+  return false;
+}
+
+/**
+ * Detects whether a Windows command uses PowerShell syntax (multiline scripts,
+ * `$env:VAR`, automatic variables, subexpressions, PascalCase `Verb-Noun`
+ * cmdlets, `.ps1` scripts in command position, statement-start `&` call
+ * operators, or unquoted `; ` statement chaining outside cmd.exe / PowerShell
+ * 5.1-incompatible constructs) so cross-platform/cmd commands keep fast
+ * `cmd.exe` execution without altering quoting behavior.
  */
 export function needsPowerShellOnWindows(command: string): boolean {
-  if (!command || EXPLICIT_POWERSHELL_INVOCATION_RE.test(command)) {
+  const trimmed = command.trim();
+  if (!trimmed) {
     return false;
   }
-  if (hasCommandPositionPs1Script(command)) {
+  if (/\r?\n/.test(trimmed)) {
+    return true;
+  }
+  if (EXPLICIT_POWERSHELL_INVOCATION_RE.test(trimmed)) {
+    return false;
+  }
+  if (hasCommandPositionPs1Script(command) || hasPowerShellCallOperator(command)) {
     return true;
   }
   const withoutSingle = stripQuotedSpans(command, false);
@@ -893,8 +990,52 @@ export function formatPowerShellCommand(command: string): string {
   return command;
 }
 
+export const MAX_PS_ENCODED_COMMAND_ARG_LEN = 24_000;
+
 export function buildPowerShellUtf8Command(command: string): string {
   return `${PS_UTF8_PREFIX} ${formatPowerShellCommand(command)}`;
+}
+
+export function encodePowerShellCommand(script: string): string {
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+
+async function runPowerShellScriptAsync(
+  bin: string,
+  command: string,
+  options: ExecOptions,
+): Promise<ExecResult> {
+  const utf8Command = buildPowerShellUtf8Command(command);
+  const encoded = encodePowerShellCommand(utf8Command);
+  if (encoded.length <= MAX_PS_ENCODED_COMMAND_ARG_LEN) {
+    return spawnAndCollect(
+      bin,
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+      false,
+      options,
+    );
+  }
+
+  // Fallback to a UTF-8 BOM temp .ps1 file when -EncodedCommand would approach
+  // Windows' 32 KB CreateProcess command-line limit. Append an explicit $? /
+  // $LASTEXITCODE check so -File propagates non-zero failures like -EncodedCommand.
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ps-"));
+  const tmpScriptPath = path.join(tmpDir, "script.ps1");
+  try {
+    const fileScript = `${utf8Command}\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }\n`;
+    await fs.writeFile(tmpScriptPath, `\uFEFF${fileScript}`, "utf8");
+    const args = [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      ...(process.platform === "win32" ? ["-ExecutionPolicy", "Bypass"] : []),
+      "-File",
+      tmpScriptPath,
+    ];
+    return await spawnAndCollect(bin, args, false, options);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 let cachedWindowsPowerShell: WindowsPowerShellBin | null | undefined;
@@ -1079,11 +1220,9 @@ export async function runShellCommandAsync(
           error: "PowerShell (pwsh or powershell.exe) is not available on PATH",
         };
       }
-      const utf8Command = buildPowerShellUtf8Command(script);
-      return spawnAndCollect(
+      return runPowerShellScriptAsync(
         cachedWindowsPowerShellExecPath ?? psBin,
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
-        false,
+        script,
         effectiveOptions,
       );
     }
@@ -1104,13 +1243,7 @@ export async function runShellCommandAsync(
           error: "pwsh is not available on PATH",
         };
       }
-      const utf8Command = buildPowerShellUtf8Command(script);
-      return spawnAndCollect(
-        pwshPath,
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
-        false,
-        effectiveOptions,
-      );
+      return runPowerShellScriptAsync(pwshPath, script, effectiveOptions);
     }
     const effectiveCommand = unwrapTrivialWindowsPowerShellCommand(command);
     const explicitPs = extractExplicitWindowsPowerShellInvocation(effectiveCommand);
@@ -1119,11 +1252,9 @@ export async function runShellCommandAsync(
         explicitPs.requestedBin,
       );
       if (explicitExecPath) {
-        const utf8Command = buildPowerShellUtf8Command(explicitPs.script);
-        return spawnAndCollect(
+        return runPowerShellScriptAsync(
           explicitExecPath,
-          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
-          false,
+          explicitPs.script,
           effectiveOptions,
         );
       }
@@ -1131,11 +1262,9 @@ export async function runShellCommandAsync(
     if (needsPowerShellOnWindows(effectiveCommand)) {
       const psBin = await resolveWindowsPowerShell();
       if (psBin) {
-        const utf8Command = buildPowerShellUtf8Command(effectiveCommand);
-        return spawnAndCollect(
+        return runPowerShellScriptAsync(
           cachedWindowsPowerShellExecPath ?? psBin,
-          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
-          false,
+          effectiveCommand,
           effectiveOptions,
         );
       }
@@ -1143,13 +1272,7 @@ export async function runShellCommandAsync(
     return spawnAndCollect(effectiveCommand, [], true, effectiveOptions);
   }
   if (shellPref === "pwsh") {
-    const utf8Command = buildPowerShellUtf8Command(command);
-    return spawnAndCollect(
-      "pwsh",
-      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", utf8Command],
-      false,
-      effectiveOptions,
-    );
+    return runPowerShellScriptAsync("pwsh", command, effectiveOptions);
   }
   return spawnAndCollect(command, [], true, effectiveOptions);
 }

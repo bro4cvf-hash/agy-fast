@@ -444,4 +444,37 @@ describe("walkFiles budget & concurrency invariants", () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+
+  it("prunes subtrees via dirFilter before fs.readdir and ignores extended heavy cache dirs", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fsutils-dirfilter-"));
+    try {
+      await fs.mkdir(path.join(root, "src", "keep"), { recursive: true });
+      await fs.mkdir(path.join(root, "src", "generated", "deep"), { recursive: true });
+      await fs.mkdir(path.join(root, ".pnpm-store", "pkg"), { recursive: true });
+      await fs.mkdir(path.join(root, ".wrangler", "state"), { recursive: true });
+      await fs.writeFile(path.join(root, "src", "keep", "a.ts"), "export const a = 1;\n", "utf8");
+      await fs.writeFile(path.join(root, "src", "generated", "deep", "b.ts"), "export const b = 2;\n", "utf8");
+      await fs.writeFile(path.join(root, ".pnpm-store", "pkg", "c.ts"), "export const c = 3;\n", "utf8");
+      await fs.writeFile(path.join(root, ".wrangler", "state", "d.ts"), "export const d = 4;\n", "utf8");
+
+      const spy = instrumentReaddir();
+      try {
+        const res = await walkFiles(root, {
+          includeHidden: true,
+          dirFilter: (relPosixDir, dirName) =>
+            dirName !== "generated" && relPosixDir !== "src/generated",
+        });
+        assert.deepEqual(res.files, ["src/keep/a.ts"]);
+        const visited = spy.getVisitedPaths().map((p) => p.replace(/\\/g, "/"));
+        assert.ok(visited.some((p) => p.endsWith("/src/keep")));
+        assert.equal(visited.some((p) => p.includes("/generated")), false);
+        assert.equal(visited.some((p) => p.includes("/.pnpm-store")), false);
+        assert.equal(visited.some((p) => p.includes("/.wrangler")), false);
+      } finally {
+        spy.restore();
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });

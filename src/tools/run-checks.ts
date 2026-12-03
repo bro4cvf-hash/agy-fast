@@ -89,7 +89,7 @@ function parseShellPreference(
   return { ok: true, value: normalized };
 }
 
-interface CheckRunOutcome {
+export interface CheckRunOutcome {
   spec: NormalizedCommand;
   /** null when the call budget ran out before the command could start. */
   result: ExecResult | null;
@@ -1053,7 +1053,7 @@ function parseTimeoutSec(val: unknown): { provided: boolean; clampedSec?: number
   };
 }
 
-function buildTimeoutTip(outcomes: CheckRunOutcome[], safeBudgetMs: number): string {
+export function buildTimeoutTip(outcomes: CheckRunOutcome[], safeBudgetMs: number): string {
   const timedOut = outcomes.filter((o) => o.result?.timedOut);
   if (timedOut.length === 0) return "";
 
@@ -1065,16 +1065,26 @@ function buildTimeoutTip(outcomes: CheckRunOutcome[], safeBudgetMs: number): str
   const budgetSec = Math.round(safeBudgetMs / 1000);
 
   if (hitDefault && hitSharedBudget) {
-    return `\nTip: timed-out command(s) hit default ${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s timeoutSec or shared ${budgetSec}s MCP call budget; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s) or defer >${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s builds/suites to run_command.`;
+    return `\nTip: timed-out command(s) hit default ${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s timeoutSec or shared ${budgetSec}s MCP call budget; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s) or defer >${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s builds/suites to run_command. For >${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s commands/renders/full test suites, run via run_command (NotificationTimeoutSeconds / IsDaemon: true) instead of run_checks (hard ${MCP_CALL_BUDGET_SEC}s MCP budget), or split into targeted/filtered commands.`;
   }
   if (hitDefault) {
-    return `\nTip: command hit default ${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s timeoutSec; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s shared MCP call budget) or defer >${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s builds/suites to run_command.`;
+    return `\nTip: command hit default ${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s timeoutSec; set timeoutSec (up to ${MCP_CALL_BUDGET_SEC}s shared MCP call budget) or defer >${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s builds/suites to run_command. For >${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s commands/renders/full test suites, run via run_command (NotificationTimeoutSeconds / IsDaemon: true), or pass explicit timeoutSec (up to ${MCP_CALL_BUDGET_SEC}) / split into targeted/filtered commands if slightly over ${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s.`;
   }
   if (hitSharedBudget) {
-    return `\nTip: command hit remaining shared ${budgetSec}s MCP call budget; run fewer slow commands per call or defer slow builds/suites to run_command.`;
+    return `\nTip: command hit remaining shared ${budgetSec}s MCP call budget; run fewer slow commands per call or defer slow builds/suites to run_command. For >${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s commands/renders/full test suites, run via run_command (NotificationTimeoutSeconds / IsDaemon: true) instead of run_checks (hard ${MCP_CALL_BUDGET_SEC}s MCP budget), or pass explicit timeoutSec (up to ${MCP_CALL_BUDGET_SEC}) / split into targeted/filtered commands.`;
   }
   if (hitExplicitLong) {
-    return `\nTip: command hit timeoutSec (max ${MCP_CALL_BUDGET_SEC}s shared MCP call budget); defer >${MCP_CALL_BUDGET_SEC}s builds/suites to run_command.`;
+    const canRaiseTimeout = timedOut.some(
+      (o) =>
+        o.spec.explicitTimeout &&
+        !o.budgetCapped &&
+        o.spec.timeoutMs >= 60_000 &&
+        o.spec.timeoutMs < MCP_CALL_BUDGET_SEC * 1000,
+    );
+    const retryOption = canRaiseTimeout
+      ? `or pass explicit timeoutSec (up to ${MCP_CALL_BUDGET_SEC}) / split into targeted/filtered commands if slightly over ${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s`
+      : `or split into targeted/filtered commands`;
+    return `\nTip: command hit timeoutSec (run_checks shares a hard ${MCP_CALL_BUDGET_SEC}s MCP call budget); for >${DEFAULT_RUN_CHECKS_TIMEOUT_SEC}s commands/renders/full test suites, run via run_command (NotificationTimeoutSeconds / IsDaemon: true) instead, ${retryOption}.`;
   }
   return "";
 }
