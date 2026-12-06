@@ -527,7 +527,7 @@ describe("read_slices", () => {
     assert.equal(tooMany.isError, true);
     assert.match(tooMany.text, /max 40 outlines/);
 
-    // Explicit maxChars: 42000 must still stay <= 8800 bytes and surface read_file tip
+    // Explicit maxChars: 42000 must still stay <= 8800 bytes and surface file-read tip
     const bigSliceFile = path.join(tmpDir, "big-slice.ts");
     await fs.writeFile(
       bigSliceFile,
@@ -544,7 +544,7 @@ describe("read_slices", () => {
       Buffer.byteLength(capped.text, "utf8") <= 8_800,
       `Expected <= 8800B, got ${Buffer.byteLength(capped.text, "utf8")}`,
     );
-    assert.match(capped.text, /use parallel read_file/);
+    assert.match(capped.text, /use parallel file-read calls if available/);
 
     // Outlining >20 dense files stays <= 8800 bytes and surfaces batch-size tip when over budget
     const denseDir = path.join(tmpDir, "dense-outlines");
@@ -1575,6 +1575,283 @@ describe("read_slices", () => {
       assert.match(edge.text, /bin\.dat\nERROR: Binary file cannot be read as text:/);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts >400-line describe suites, TS typed/generic arrows, Go constraints, C++ default args, Rust bounds/raw strings, Python depth/f-strings, Markdown nested fences, and Branch B omission footers", async () => {
+    // 1. >400-line describe(...) suite gets its real closing line (no 400-line cap)
+    const bigSuiteLines = [
+      'describe("massive suite", () => {',
+      '  it("first test", () => {',
+      "    const x = 1;",
+      "  });",
+      ...Array.from({ length: 450 }, (_, idx) => `  // filler line ${idx}`),
+      '  it("last test", () => {',
+      "    const y = 2;",
+      "  });",
+      "});",
+    ];
+    const bigSuiteSyms = extractSymbols("big.test.ts", bigSuiteLines.join("\n"));
+    const suiteSym = bigSuiteSyms.find((s) => s.kind === "suite" && s.name === "massive suite");
+    assert.ok(suiteSym, "Expected massive suite symbol");
+    assert.equal(suiteSym.startLine, 1);
+    assert.equal(suiteSym.endLine, bigSuiteLines.length);
+    const lastIt = bigSuiteSyms.find((s) => s.kind === "test" && s.name === "last test");
+    assert.ok(lastIt && lastIt.depth === 1 && lastIt.endLine === bigSuiteLines.length - 1);
+
+    // 2. TS typed & generic arrows (single-line and multiline, plus negative non-arrow parenthesized expr)
+    const tsArrowSyms = extractSymbols(
+      "arrows.ts",
+      [
+        "export const typedArrow: (x: number) => string = (x) => String(x);",
+        "export const multilineTypedArrow: (x: number) => string = (",
+        "  x,",
+        ") => {",
+        "  return String(x);",
+        "};",
+        "export const genericArrow = <T>(x: T) => x;",
+        "export const asyncGenericArrow = async <T extends { id: number }, U = string>(",
+        "  x: T,",
+        "): Promise<U> => {",
+        "  return x as unknown as U;",
+        "};",
+        "export const notAFn: (() => void) | null = (",
+        "  getCallback()",
+        ");",
+      ].join("\n"),
+    );
+    assert.deepEqual(
+      tsArrowSyms.map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}`),
+      [
+        "function:typedArrow:1-1",
+        "function:multilineTypedArrow:2-6",
+        "function:genericArrow:7-7",
+        "function:asyncGenericArrow:8-12",
+      ],
+    );
+
+    // 3. Go interface{} / struct{} / multiline generic constraints
+    const goSyms = extractSymbols(
+      "constraints.go",
+      [
+        "package main",
+        "",
+        "func WithGeneric[T interface{ ~int | ~string }](x T) T {",
+        "  return x",
+        "}",
+        "",
+        "func WithMultilineConstraint[",
+        "  T interface{",
+        "    String() string",
+        "  },",
+        "](x T) interface{} {",
+        "  return x",
+        "}",
+        "",
+        "func ReturnsMultilineStruct() struct {",
+        "  A int",
+        "} {",
+        "  return struct{ A int }{A: 1}",
+        "}",
+        "",
+        "func ReturnsWrappedTuple() (",
+        "  res interface{},",
+        "  err error,",
+        ") {",
+        "  return nil, nil",
+        "}",
+      ].join("\n"),
+    );
+    assert.deepEqual(
+      goSyms.map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}`),
+      [
+        "function:WithGeneric:3-5",
+        "function:WithMultilineConstraint:7-13",
+        "function:ReturnsMultilineStruct:15-19",
+        "function:ReturnsWrappedTuple:21-26",
+      ],
+    );
+
+    // 4. C++ / C# default-arg functions vs variable assignments outside `(...)`
+    const cppSyms = extractSymbols(
+      "config.cpp",
+      [
+        "int globalVal = compute(1, 2);",
+        "auto pending = make(",
+        "  1",
+        ");",
+        'void configure(int port = 8080, const std::string& host = "localhost") {',
+        "  return;",
+        "}",
+        "void withBraceDefault(std::vector<int> v = {1, 2}) {",
+        "  return;",
+        "}",
+      ].join("\n"),
+    );
+    assert.deepEqual(
+      cppSyms.map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}`),
+      [
+        "function:configure:5-7",
+        "function:withBraceDefault:8-10",
+      ],
+    );
+
+    const csSyms = extractSymbols(
+      "Service.cs",
+      [
+        "public class Service {",
+        '  public async Task<int> FetchAsync(int retries = 3, string label = "x=y") {',
+        "    return retries;",
+        "  }",
+        "}",
+      ].join("\n"),
+    );
+    assert.deepEqual(
+      csSyms.map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}`),
+      [
+        "class:Service:1-5",
+        "method:FetchAsync:2-4",
+      ],
+    );
+
+    // 5. Rust Fn(...) trait bounds, associated-type `=` bounds, and raw strings
+    const rustSyms = extractSymbols(
+      "bounds.rs",
+      [
+        "pub fn apply<F: Fn(i32) -> i32>(f: F, x: i32) -> i32 {",
+        "  f(x)",
+        "}",
+        "pub fn sum_items<T: Iterator<Item = i32>>(it: T) -> i32 {",
+        '  let a = r"}\\";',
+        '  let b = r#"fake "pub fn spoof_a() {}" { } "#;',
+        '  let c = br##"multiline',
+        "pub fn spoof_b() {}",
+        '"#',
+        '"##;',
+        "  0",
+        "}",
+        "impl<T: Iterator<Item = i32>> IterExt<T> {",
+        "  pub fn count_all(&self) -> usize { 0 }",
+        "}",
+      ].join("\n"),
+    );
+    assert.deepEqual(
+      rustSyms.map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}`),
+      [
+        "fn:apply<F: Fn(i32) -> i32>:1-3",
+        "fn:sum_items<T: Iterator<Item = i32>>:4-12",
+        "impl:<T: Iterator<Item = i32>> IterExt<T>:13-15",
+        "fn:count_all:14-14",
+      ],
+    );
+
+    // 6. Python nested depth stack + triple-quoted f-strings in continuation & decorator lexing
+    const pySyms = extractSymbols(
+      "nested_fstring.py",
+      [
+        "class Outer:",
+        "    class Inner:",
+        "        def method(self):",
+        "            def closure():",
+        '                msg = f"""',
+        "def fake_inside_fstring():",
+        "    pass",
+        "{",
+        '    "def fake_inside_expr(): pass"',
+        "}",
+        '"""',
+        "                return msg",
+        "            return closure",
+        "",
+        '@app.get(description=f"""',
+        "@app.post('/spoofed')",
+        "{user['a)b']}",
+        '""", path="/real-route")',
+        "def endpoint():",
+        "    return 1",
+      ].join("\n"),
+    );
+    assert.deepEqual(
+      pySyms.map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}:d${s.depth}${s.detail ?? ""}`),
+      [
+        "class:Outer:1-13:d0",
+        "class:Inner:2-13:d1",
+        "method:method:3-13:d2",
+        "function:closure:4-12:d3",
+        "function:endpoint:15-20:d0(route GET /real-route)",
+      ],
+    );
+
+    // 7. Markdown nested backtick/tilde fences and closing-fence info-string rules
+    const mdSyms = extractSymbols(
+      "nested.md",
+      [
+        "# Intro",
+        "````markdown",
+        "```bash",
+        "# Fake Heading 1",
+        "```",
+        "~~~",
+        "```not-a-closing-fence",
+        "# Fake Heading 2",
+        "````",
+        "## Real Section",
+        "~~~python",
+        "```",
+        "# Fake Heading 3",
+        "~~~info-not-closing",
+        "# Fake Heading 4",
+        "~~~~",
+        "## End",
+      ].join("\n"),
+    );
+    assert.deepEqual(
+      mdSyms.map((s) => `${s.kind}:${s.name}:${s.startLine}-${s.endLine}`),
+      [
+        "h1:Intro:1-17",
+        "h2:Real Section:10-16",
+        "h2:End:17-17",
+      ],
+    );
+
+    // 8. packOutlineToBudget Branch B: when top-level symbols fit alone but adding `... (+N nested)` overflows,
+    // never silently drop the omission notice (must stay <= budget AND include an omission footer)
+    const branchBDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-branch-b-"));
+    try {
+      const targetRel = "branch_b.ts";
+      const fileLines = [
+        "export class FirstBox {",
+        ...Array.from({ length: 12 }, (_, idx) => `  m_${idx}() { return ${idx}; }`),
+        "}",
+      ];
+      for (let t = 0; t < 30; t++) {
+        fileLines.push(`export function topLevelFunctionNumber_${String(t).padStart(2, "0")}() { return ${t}; }`);
+      }
+      const content = fileLines.join("\n");
+      await fs.writeFile(path.join(branchBDir, targetRel), content, "utf8");
+
+      // Compute exact char length of header + all top-level lines (without nested footer)
+      const syms = extractSymbols(targetRel, content);
+      const header = `## Outline: ${targetRel} (${fileLines.length} lines)`;
+      const topLines = syms
+        .filter((s) => s.depth === 0)
+        .map((s) => {
+          const span = s.endLine > s.startLine ? `L${s.startLine}-L${s.endLine}` : `L${s.startLine}`;
+          return `${span} [${s.kind}] ${s.name}`;
+        });
+      const exactTopLen = `${header}\n${topLines.join("\n")}`.length;
+      // Budget fits top-level symbols without footer (exactTopLen >= 1000), overflows with `... (+12 nested)`
+      assert.ok(exactTopLen >= 1000, `Expected exactTopLen >= 1000, got ${exactTopLen}`);
+      const res = await runQuickOutline({
+        cwd: branchBDir,
+        paths: [targetRel],
+        maxChars: exactTopLen + 4,
+      });
+      assert.equal(res.isError, false);
+      assert.ok(res.text.length <= exactTopLen + 4);
+      assert.match(res.text, /\n\.\.\. \(\+\d+ /);
+    } finally {
+      await fs.rm(branchBDir, { recursive: true, force: true });
     }
   });
 });

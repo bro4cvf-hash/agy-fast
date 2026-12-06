@@ -19,7 +19,6 @@ import {
   DEFAULT_INLINE_MAX_BYTES,
   computeWaterFillBudgets,
   fitSectionsToByteBudget,
-  formatCompactCommandOutputWithMeta,
   formatExitFailureLabel,
   normalizeTerminalOutput,
   prepareCompactCommandOutput,
@@ -123,7 +122,6 @@ interface CompactPassEntry {
   compactHeader: string;
   body: string;
   fullBlock: string;
-  truncated: boolean;
 }
 
 /**
@@ -337,47 +335,71 @@ export async function runChecks(
   }
   const defaultShell = parsedDefaultShell.value;
 
-  const normalized: NormalizedCommand[] = [];
+  interface ParsedSpecEntry {
+    index: number;
+    name: string;
+    command: string;
+    trimmedSpecCwd: string;
+    cmdCwd: string;
+    timeoutMs: number;
+    explicitTimeout: boolean;
+    shell?: ShellPreference;
+    syncError?: string;
+  }
+
+  const parsedEntries: ParsedSpecEntry[] = [];
+  const uniqueCmdCwds = new Set<string>();
   for (let i = 0; i < rawCommands.length; i++) {
     const raw = rawCommands[i];
     const spec: CheckCommandSpec =
       typeof raw === "string" ? { command: raw } : (raw as unknown as CheckCommandSpec);
     if (!spec || typeof spec.command !== "string" || !spec.command.trim()) {
-      return {
-        text: withValidationExample(
+      parsedEntries.push({
+        index: i,
+        name: "",
+        command: "",
+        trimmedSpecCwd: "",
+        cmdCwd: baseCwd,
+        timeoutMs: 0,
+        explicitTimeout: false,
+        syncError: withValidationExample(
           `Error: commands[${i}] must contain a non-empty 'command' string.`,
           TOOL_VALIDATION_EXAMPLES.run_checks,
         ),
-        isError: true,
-      };
+      });
+      break;
     }
     if (spec.cwd !== undefined && spec.cwd !== null && typeof spec.cwd !== "string") {
-      return {
-        text: `Error: commands[${i}].cwd must be a string path.`,
-        isError: true,
-      };
+      parsedEntries.push({
+        index: i,
+        name: "",
+        command: "",
+        trimmedSpecCwd: "",
+        cmdCwd: baseCwd,
+        timeoutMs: 0,
+        explicitTimeout: false,
+        syncError: `Error: commands[${i}].cwd must be a string path.`,
+      });
+      break;
     }
     const parsedSpecShell = parseShellPreference(spec.shell, `commands[${i}].shell`);
     if (!parsedSpecShell.ok) {
-      return { text: parsedSpecShell.error, isError: true };
+      parsedEntries.push({
+        index: i,
+        name: "",
+        command: "",
+        trimmedSpecCwd: "",
+        cmdCwd: baseCwd,
+        timeoutMs: 0,
+        explicitTimeout: false,
+        syncError: parsedSpecShell.error,
+      });
+      break;
     }
     const trimmedSpecCwd = spec.cwd?.trim() || "";
     const cmdCwd = trimmedSpecCwd ? resolvePath(trimmedSpecCwd, baseCwd) : baseCwd;
-    if (trimmedSpecCwd) {
-      try {
-        const st = await fs.stat(cmdCwd);
-        if (!st.isDirectory()) {
-          return {
-            text: `Error: commands[${i}].cwd is not a directory: ${cmdCwd}`,
-            isError: true,
-          };
-        }
-      } catch {
-        return {
-          text: `Error: commands[${i}].cwd does not exist: ${cmdCwd}`,
-          isError: true,
-        };
-      }
+    if (trimmedSpecCwd && cmdCwd !== baseCwd) {
+      uniqueCmdCwds.add(cmdCwd);
     }
     const parsedSpecTimeout = parseTimeoutSec(spec.timeoutSec);
     const explicitTimeout = parsedSpecTimeout.provided || parsedDefaultTimeout.provided;
@@ -386,14 +408,62 @@ export async function runChecks(
       : parsedDefaultTimeout.provided
         ? parsedDefaultTimeout.clampedSec! * 1000
         : fallbackDefaultTimeoutMs;
-    normalized.push({
+    parsedEntries.push({
       index: i,
       name: spec.name?.trim() || `check-${i + 1}`,
       command: spec.command.trim(),
-      cwd: cmdCwd,
+      trimmedSpecCwd,
+      cmdCwd,
       timeoutMs,
       explicitTimeout,
       shell: parsedSpecShell.value ?? defaultShell,
+    });
+  }
+
+  const cwdStatErrors = new Map<string, "not_dir" | "missing">();
+  if (uniqueCmdCwds.size > 0) {
+    await Promise.all(
+      [...uniqueCmdCwds].map(async (dir) => {
+        try {
+          const st = await fs.stat(dir);
+          if (!st.isDirectory()) {
+            cwdStatErrors.set(dir, "not_dir");
+          }
+        } catch {
+          cwdStatErrors.set(dir, "missing");
+        }
+      }),
+    );
+  }
+
+  const normalized: NormalizedCommand[] = [];
+  for (const entry of parsedEntries) {
+    if (entry.syncError) {
+      return { text: entry.syncError, isError: true };
+    }
+    if (entry.trimmedSpecCwd) {
+      const cwdErr = cwdStatErrors.get(entry.cmdCwd);
+      if (cwdErr === "not_dir") {
+        return {
+          text: `Error: commands[${entry.index}].cwd is not a directory: ${entry.cmdCwd}`,
+          isError: true,
+        };
+      }
+      if (cwdErr === "missing") {
+        return {
+          text: `Error: commands[${entry.index}].cwd does not exist: ${entry.cmdCwd}`,
+          isError: true,
+        };
+      }
+    }
+    normalized.push({
+      index: entry.index,
+      name: entry.name,
+      command: entry.command,
+      cwd: entry.cmdCwd,
+      timeoutMs: entry.timeoutMs,
+      explicitTimeout: entry.explicitTimeout,
+      shell: entry.shell,
     });
   }
 
@@ -438,6 +508,8 @@ export async function runChecks(
   const summaryHeader = `Checks: ${counts.join(", ")} (wall: ${wallMs}ms)`;
 
   const separator = "\n\n";
+  const MAX_ECHOED_CMD_CHARS = 200;
+  const MAX_ECHOED_CMD_BYTES = 200;
   const capCmdDisplay = (cmd: string, maxCmdChars: number, maxCmdBytes: number): string => {
     if (cmd.length <= maxCmdChars && Buffer.byteLength(cmd, "utf8") <= maxCmdBytes) {
       return cmd;
@@ -445,6 +517,14 @@ export async function runChecks(
     const charCap = Math.max(8, maxCmdChars - 3);
     const byteCap = Math.max(8, maxCmdBytes - 3);
     return `${sliceUtf8Bytes(sliceSafeChars(cmd, charCap), byteCap)}...`;
+  };
+  const formatEchoedCommand = (
+    cmd: string,
+    maxCmdChars = MAX_ECHOED_CMD_CHARS,
+    maxCmdBytes = MAX_ECHOED_CMD_BYTES,
+  ): string => {
+    const singleLine = cmd.replace(/\s*\r?\n\s*/g, " ").trim();
+    return capCmdDisplay(singleLine, maxCmdChars, maxCmdBytes);
   };
 
   const formatNotRunBlock = (spec: NormalizedCommand, availChars: number): string => {
@@ -463,7 +543,7 @@ export async function runChecks(
         : `${sliceSafeChars(baseHeader, perNotRunShare - 3)}...`;
     }
     const perNotRunCap = Math.min(180, cmdRoom);
-    const shortCmd = capCmdDisplay(spec.command, perNotRunCap, perNotRunCap);
+    const shortCmd = formatEchoedCommand(spec.command, perNotRunCap, perNotRunCap);
     return `${baseHeader}\n$ ${shortCmd}`;
   };
 
@@ -473,7 +553,8 @@ export async function runChecks(
     blockCharShare: number,
     blockByteShare: number,
   ): string => {
-    const fullPrefix = `${headerLine}\n$ ${cmd}\n`;
+    const previewCmd = formatEchoedCommand(cmd);
+    const fullPrefix = `${headerLine}\n$ ${previewCmd}\n`;
     const headerLineBytes = Buffer.byteLength(headerLine, "utf8");
     const fullPrefixBytes = Buffer.byteLength(fullPrefix, "utf8");
     const maxPrefixChars = Math.max(
@@ -492,9 +573,15 @@ export async function runChecks(
     if (remChars < 48 || remBytes < 48) {
       return `${headerLine}\n`;
     }
-    const maxCmdChars = Math.max(20, maxPrefixChars - headerLine.length - 4);
-    const maxCmdBytes = Math.max(20, maxPrefixBytes - headerLineBytes - 4);
-    const displayCmd = capCmdDisplay(cmd, maxCmdChars, maxCmdBytes);
+    const maxCmdChars = Math.min(
+      MAX_ECHOED_CMD_CHARS,
+      Math.max(20, maxPrefixChars - headerLine.length - 4),
+    );
+    const maxCmdBytes = Math.min(
+      MAX_ECHOED_CMD_BYTES,
+      Math.max(20, maxPrefixBytes - headerLineBytes - 4),
+    );
+    const displayCmd = formatEchoedCommand(cmd, maxCmdChars, maxCmdBytes);
     return `${headerLine}\n$ ${displayCmd}\n`;
   };
 
@@ -505,9 +592,10 @@ export async function runChecks(
   const timeoutTipBytes = Buffer.byteLength(timeoutTip, "utf8");
 
   // Precompute normalized/prepared entries once so optional spill re-budgeting avoids redundant ANSI/folding passes.
+  const normalizedCombined: Array<string | undefined> = new Array(outcomes.length);
   const fullPreparedEntries =
     outputMode === "full"
-      ? outcomes.map(({ spec, result, passed }) => {
+      ? outcomes.map(({ spec, result, passed }, idx) => {
           if (!result) {
             return { notRun: true as const, spec };
           }
@@ -519,13 +607,16 @@ export async function runChecks(
                 ? "PASS"
                 : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
           const headerLine = `## [${badge}] ${spec.name} (${result.durationMs}ms)`;
-          const fullPrefix = `${headerLine}\n$ ${spec.command}\n`;
-          const combined = [
-            normalizeTerminalOutput(result.stdout),
-            normalizeTerminalOutput(result.stderr),
-          ]
-            .filter(Boolean)
-            .join("\n");
+          const fullPrefix = `${headerLine}\n$ ${formatEchoedCommand(spec.command)}\n`;
+          const combined = result.error
+            ? ""
+            : [
+                normalizeTerminalOutput(result.stdout),
+                normalizeTerminalOutput(result.stderr),
+              ]
+                .filter(Boolean)
+                .join("\n");
+          normalizedCombined[idx] = combined;
           const rawBody = result.error
             ? `spawn error: ${result.error}`
             : combined || "(no output)";
@@ -573,14 +664,16 @@ export async function runChecks(
       const { spec, result, passed } = outcomes[i]!;
       if (!result) continue;
       if (passed) {
-        const meta = formatCompactCommandOutputWithMeta({
+        const prepared = prepareCompactCommandOutput({
           stdout: result.stdout,
           stderr: result.stderr,
           exitCode: result.exitCode,
+          signal: result.signal,
           timedOut: result.timedOut,
           error: result.error,
-          maxChars: 300,
         });
+        normalizedCombined[i] = prepared.normalizedCombined;
+        const meta = renderPreparedCompactCommandOutput(prepared, 300);
         const compactHeader = `- [PASS ${result.durationMs}ms] ${spec.name}`;
         const fullBlock = `${compactHeader} (\`${spec.command}\`): ${meta.text}`;
         compactPassPrepared.push({
@@ -588,7 +681,6 @@ export async function runChecks(
           compactHeader,
           body: meta.text,
           fullBlock,
-          truncated: meta.truncated,
         });
         continue;
       }
@@ -599,7 +691,7 @@ export async function runChecks(
           ? "TIMEOUT"
           : `FAIL (${formatExitFailureLabel(result.exitCode, result.signal)})`;
       const badgeLine = `## [${badge} ${result.durationMs}ms] ${spec.name}`;
-      const header = `${badgeLine}\n$ ${spec.command}\n`;
+      const header = `${badgeLine}\n$ ${formatEchoedCommand(spec.command)}\n`;
 
       // Prepare & fold ONCE per failing command to measure true folded size
       const prepared = prepareCompactCommandOutput({
@@ -610,6 +702,7 @@ export async function runChecks(
         timedOut: result.timedOut,
         error: result.error,
       });
+      normalizedCombined[i] = prepared.normalizedCombined;
       const pass1Ceiling = Math.max(maxChars, prepared.bodyText.length + 256);
       const pass1Meta = renderPreparedCompactCommandOutput(prepared, pass1Ceiling);
       compactFailPrepared.push({
@@ -745,7 +838,6 @@ export async function runChecks(
       }
 
       for (const p of passEntries) {
-        if (p.truncated) truncated = true;
         blocks[p.index] = p.fullBlock;
         passChars += p.fullBlock.length;
         passBytes += Buffer.byteLength(p.fullBlock, "utf8");
@@ -977,7 +1069,11 @@ export async function runChecks(
 
   const initial = renderOutput(maxChars, maxBytes);
   if (initial.truncated) {
-    const spillContent = buildRunChecksSpillContent(summaryHeader, outcomes);
+    const spillContent = buildRunChecksSpillContent(
+      summaryHeader,
+      outcomes,
+      normalizedCombined,
+    );
     const reservation = reserveSpill({
       tool: "run_checks",
       rawContent: spillContent,
@@ -1010,9 +1106,11 @@ export async function runChecks(
 function buildRunChecksSpillContent(
   summaryHeader: string,
   outcomes: CheckRunOutcome[],
+  normalizedCombined?: Array<string | undefined>,
 ): string {
   const sections: string[] = [summaryHeader];
-  for (const { spec, result, passed } of outcomes) {
+  for (let i = 0; i < outcomes.length; i++) {
+    const { spec, result, passed } = outcomes[i]!;
     if (!result) {
       sections.push(`## [NOT RUN] ${spec.name}\n$ ${spec.command}`);
       continue;
@@ -1029,9 +1127,14 @@ function buildRunChecksSpillContent(
       sections.push(`${headerLine}\nspawn error: ${result.error}`);
       continue;
     }
-    const out = normalizeTerminalOutput(result.stdout);
-    const err = normalizeTerminalOutput(result.stderr);
-    const combined = [out, err].filter(Boolean).join("\n");
+    const combined =
+      normalizedCombined?.[i] ??
+      [
+        normalizeTerminalOutput(result.stdout),
+        normalizeTerminalOutput(result.stderr),
+      ]
+        .filter(Boolean)
+        .join("\n");
     const body = result.timedOut
       ? combined
         ? `TIMED OUT\n${combined}`

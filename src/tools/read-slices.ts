@@ -51,6 +51,33 @@ interface ScanState {
   templateExprStack: number[]; // tracks open `{` depth inside `${...}` of nested template strings
   inBacktick: boolean;
   parenDepth?: number;
+  bracketDepth?: number;
+  rustRawHashes?: number | null;
+}
+
+interface BraceSpanTracker {
+  lineIdx: number;
+  parenStack: Array<{ line: number; isFirstOnLine: boolean }>;
+  braceStack: Array<{ id: number; line: number; inParensOrBrackets: boolean }>;
+  braceEndLines: number[];
+  firstParenEndLine: number[];
+  topOpensOnLine: number[];
+  hasClosedTopBrace: boolean;
+  seenParenOnLine: boolean;
+  hasArrow: boolean;
+}
+
+interface LineSpanInfo {
+  startsInCommentOrString: boolean;
+  braceDepthBefore: number;
+  parenDepthAfter: number;
+  bracketDepthAfter: number;
+  endsWithSemi: boolean;
+  lastCodeChar: string;
+  hasArrow: boolean;
+  firstParenEndLine: number;
+  firstUnclosedTopBraceId: number;
+  hasClosedTopBrace: boolean;
 }
 
 function isRegexStartContext(line: string, slashIdx: number): boolean {
@@ -92,6 +119,7 @@ function scanBracesOnLine(
   lang: BraceLang,
   ignoreBracesInParensBeforeOpen = false,
   alreadySeenOpen = false,
+  tracker?: BraceSpanTracker,
 ): {
   open: number;
   close: number;
@@ -105,6 +133,7 @@ function scanBracesOnLine(
   let openParen = 0;
   let closeParen = 0;
   let parenDepth = state.parenDepth ?? 0;
+  let bracketDepth = state.bracketDepth ?? 0;
   let seenOpen = alreadySeenOpen;
   let inSingle = false;
   let inDouble = false;
@@ -121,6 +150,25 @@ function scanBracesOnLine(
       if (ch === "*" && next === "/") {
         state.inBlockComment = false;
         i++;
+      }
+      continue;
+    }
+
+    if (state.rustRawHashes !== undefined && state.rustRawHashes !== null) {
+      if (ch === '"') {
+        const needed = state.rustRawHashes;
+        let matched = true;
+        for (let h = 1; h <= needed; h++) {
+          if (line[i + h] !== "#") {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) {
+          state.rustRawHashes = null;
+          i += needed;
+          lastCodeChar = '"';
+        }
       }
       continue;
     }
@@ -191,6 +239,22 @@ function scanBracesOnLine(
       continue;
     }
 
+    // Rust raw strings: r"...", r#"..."#, br#"..."#, cr#"..."# (no backslash escapes)
+    if (
+      lang === "rust" &&
+      (ch === "r" || ((ch === "b" || ch === "c") && next === "r")) &&
+      (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1]!))
+    ) {
+      const hashStart = ch === "r" ? i + 1 : i + 2;
+      let hashes = 0;
+      while (line[hashStart + hashes] === "#") hashes++;
+      if (line[hashStart + hashes] === '"') {
+        state.rustRawHashes = hashes;
+        i = hashStart + hashes;
+        continue;
+      }
+    }
+
     // Regex literal (JS/TS only); never treat JSX closing `</Tag>` or self-closing `/>` as a regex start
     if (
       lang === "js" &&
@@ -226,12 +290,27 @@ function scanBracesOnLine(
       continue;
     }
 
+    if (tracker && ch === "=" && next === ">") {
+      tracker.hasArrow = true;
+    }
+
     if (ch === "{") {
       if (state.templateExprStack.length > 0) {
         state.templateExprStack[state.templateExprStack.length - 1]! += 1;
-      } else if (!(ignoreBracesInParensBeforeOpen && !seenOpen && parenDepth > 0)) {
-        open++;
-        seenOpen = true;
+      } else {
+        const inParensOrBrackets = parenDepth > 0 || bracketDepth > 0;
+        if (tracker) {
+          const id = tracker.braceEndLines.length;
+          tracker.braceEndLines.push(0);
+          tracker.braceStack.push({ id, line: tracker.lineIdx, inParensOrBrackets });
+          if (!inParensOrBrackets) {
+            tracker.topOpensOnLine.push(id);
+          }
+        }
+        if (!(ignoreBracesInParensBeforeOpen && !seenOpen && inParensOrBrackets)) {
+          open++;
+          seenOpen = true;
+        }
       }
       lastCodeChar = "{";
     } else if (ch === "}") {
@@ -243,24 +322,58 @@ function scanBracesOnLine(
         } else {
           state.templateExprStack[state.templateExprStack.length - 1] = top - 1;
         }
-      } else if (!(ignoreBracesInParensBeforeOpen && !seenOpen && parenDepth > 0)) {
-        close++;
+      } else {
+        const inParensOrBrackets = parenDepth > 0 || bracketDepth > 0;
+        if (tracker) {
+          const popped = tracker.braceStack.pop();
+          if (popped) {
+            tracker.braceEndLines[popped.id] = tracker.lineIdx + 1;
+            if (!popped.inParensOrBrackets) {
+              const idxInLine = tracker.topOpensOnLine.indexOf(popped.id);
+              if (idxInLine >= 0) {
+                tracker.topOpensOnLine.splice(idxInLine, 1);
+                tracker.hasClosedTopBrace = true;
+              }
+            }
+          }
+        }
+        if (!(ignoreBracesInParensBeforeOpen && !seenOpen && inParensOrBrackets)) {
+          close++;
+        }
       }
       lastCodeChar = "}";
     } else if (ch === "(") {
       openParen++;
       parenDepth++;
       lastCodeChar = "(";
+      if (tracker) {
+        const isFirstOnLine = !tracker.seenParenOnLine;
+        tracker.seenParenOnLine = true;
+        tracker.parenStack.push({ line: tracker.lineIdx, isFirstOnLine });
+      }
     } else if (ch === ")") {
       closeParen++;
       parenDepth = Math.max(0, parenDepth - 1);
       lastCodeChar = ")";
+      if (tracker) {
+        const popped = tracker.parenStack.pop();
+        if (popped && popped.isFirstOnLine) {
+          tracker.firstParenEndLine[popped.line] = tracker.lineIdx + 1;
+        }
+      }
+    } else if (ch === "[") {
+      bracketDepth++;
+      lastCodeChar = "[";
+    } else if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      lastCodeChar = "]";
     } else if (!/\s/.test(ch)) {
       lastCodeChar = ch;
     }
   }
 
   state.parenDepth = parenDepth;
+  state.bracketDepth = bracketDepth;
 
   return {
     open,
@@ -272,52 +385,124 @@ function scanBracesOnLine(
   };
 }
 
-function findBraceBlockEnd(
+function computeFileSpans(
   lines: string[],
-  startIdx: number,
-  lang: BraceLang = "c",
-): number {
-  let depth = 0;
-  let seenOpen = false;
+  lang: BraceLang,
+): { lineInfo: LineSpanInfo[]; braceEndLines: number[] } {
   const state: ScanState = {
     inBlockComment: false,
     templateExprStack: [],
     inBacktick: false,
     parenDepth: 0,
+    bracketDepth: 0,
+    rustRawHashes: null,
   };
-  const maxScan = Math.min(lines.length, startIdx + 2000);
+  const tracker: BraceSpanTracker = {
+    lineIdx: 0,
+    parenStack: [],
+    braceStack: [],
+    braceEndLines: [],
+    firstParenEndLine: new Array<number>(lines.length).fill(0),
+    topOpensOnLine: [],
+    hasClosedTopBrace: false,
+    seenParenOnLine: false,
+    hasArrow: false,
+  };
+  const lineInfo = new Array<LineSpanInfo>(lines.length);
 
-  for (let i = startIdx; i < maxScan; i++) {
-    const { open, close, endsWithSemi, lastCodeChar } = scanBracesOnLine(
+  for (let i = 0; i < lines.length; i++) {
+    const startsInCommentOrString =
+      state.inBlockComment ||
+      state.inBacktick ||
+      (state.rustRawHashes !== undefined && state.rustRawHashes !== null);
+    const braceDepthBefore = tracker.braceStack.length;
+    tracker.lineIdx = i;
+    tracker.topOpensOnLine.length = 0;
+    tracker.hasClosedTopBrace = false;
+    tracker.seenParenOnLine = false;
+    tracker.hasArrow = false;
+
+    const { endsWithSemi, lastCodeChar } = scanBracesOnLine(
       lines[i]!,
       state,
       lang,
-      lang === "js" || lang === "go",
-      seenOpen,
+      false,
+      false,
+      tracker,
     );
-    if (open > 0) seenOpen = true;
-    depth += open - close;
-    if (seenOpen && depth <= 0) {
-      // Inline generic return type like `): Promise<{ ok: boolean }>\n{` closes with `>` before body `{`
-      if (lang === "js" && lastCodeChar === ">" && i <= startIdx + 12) {
-        seenOpen = false;
-        depth = 0;
-        continue;
-      }
-      return i + 1;
-    }
-    if (!seenOpen && (state.parenDepth ?? 0) <= 0 && endsWithSemi) {
-      return i + 1;
-    }
-    // Multiline signature without opening brace after 40 lines
-    if (!seenOpen && i > startIdx + 40) {
-      return startIdx + 1;
-    }
+
+    lineInfo[i] = {
+      startsInCommentOrString,
+      braceDepthBefore,
+      parenDepthAfter: state.parenDepth ?? 0,
+      bracketDepthAfter: state.bracketDepth ?? 0,
+      endsWithSemi,
+      lastCodeChar,
+      hasArrow: tracker.hasArrow,
+      firstParenEndLine: 0,
+      firstUnclosedTopBraceId: tracker.topOpensOnLine[0] ?? -1,
+      hasClosedTopBrace: tracker.hasClosedTopBrace,
+    };
   }
-  return seenOpen ? Math.min(lines.length, maxScan) : startIdx + 1;
+
+  for (let i = 0; i < lines.length; i++) {
+    lineInfo[i]!.firstParenEndLine = tracker.firstParenEndLine[i] ?? 0;
+  }
+  for (const unclosed of tracker.braceStack) {
+    tracker.braceEndLines[unclosed.id] = lines.length;
+  }
+
+  return { lineInfo, braceEndLines: tracker.braceEndLines };
 }
 
-function findTypeAliasEnd(lines: string[], startIdx: number): number {
+function resolveBraceBlockEnd(
+  info: LineSpanInfo[],
+  braceEndLines: number[],
+  startIdx: number,
+  lang: BraceLang,
+): number {
+  const maxScan = Math.min(info.length, startIdx + 41);
+  for (let k = startIdx; k < maxScan; k++) {
+    const li = info[k]!;
+    if (li.firstUnclosedTopBraceId >= 0) {
+      let endLine = braceEndLines[li.firstUnclosedTopBraceId]!;
+      if (lang === "go" || lang === "js") {
+        while (
+          endLine > 0 &&
+          endLine - 1 <= startIdx + 40 &&
+          info[endLine - 1]!.firstUnclosedTopBraceId >= 0
+        ) {
+          const nextEnd = braceEndLines[info[endLine - 1]!.firstUnclosedTopBraceId]!;
+          if (nextEnd <= endLine) break;
+          endLine = nextEnd;
+        }
+      }
+      return endLine;
+    }
+    if (li.hasClosedTopBrace && li.parenDepthAfter <= 0 && li.bracketDepthAfter <= 0) {
+      if (lang === "js" && li.lastCodeChar === ">" && k <= startIdx + 12) {
+        continue;
+      }
+      return k + 1;
+    }
+    if (li.parenDepthAfter <= 0 && li.bracketDepthAfter <= 0 && li.endsWithSemi) {
+      return k + 1;
+    }
+  }
+  return startIdx + 1;
+}
+
+function resolveParenCallEnd(info: LineSpanInfo[], startIdx: number): number {
+  const end = info[startIdx]?.firstParenEndLine ?? 0;
+  return end > 0 ? end : startIdx + 1;
+}
+
+function findTypeAliasEnd(
+  lines: string[],
+  startIdx: number,
+  info: LineSpanInfo[],
+  braceEndLines: number[],
+): number {
   const firstLine = lines[startIdx] ?? "";
   const eqIdx = firstLine.indexOf("=");
   const rhs = eqIdx >= 0 ? firstLine.slice(eqIdx + 1) : firstLine;
@@ -329,7 +514,7 @@ function findTypeAliasEnd(lines: string[], startIdx: number): number {
   };
   const firstScan = scanBracesOnLine(rhs, state, "js");
   if (firstScan.open > firstScan.close) {
-    return findBraceBlockEnd(lines, startIdx, "js");
+    return resolveBraceBlockEnd(info, braceEndLines, startIdx, "js");
   }
   if (firstScan.endsWithSemi && firstScan.openParen <= firstScan.closeParen) {
     return startIdx + 1;
@@ -356,7 +541,7 @@ function findTypeAliasEnd(lines: string[], startIdx: number): number {
     endIdx++;
     const scan = scanBracesOnLine(nextLine, state, "js");
     if (scan.open > scan.close) {
-      return findBraceBlockEnd(lines, endIdx, "js");
+      return resolveBraceBlockEnd(info, braceEndLines, endIdx, "js");
     }
     parenBal += scan.openParen - scan.closeParen;
     prevLast = scan.lastCodeChar;
@@ -365,45 +550,251 @@ function findTypeAliasEnd(lines: string[], startIdx: number): number {
   return endIdx + 1;
 }
 
-function findParenCallEnd(lines: string[], startIdx: number): number {
-  const state: ScanState = {
-    inBlockComment: false,
-    templateExprStack: [],
-    inBacktick: false,
-    parenDepth: 0,
-  };
-  let seenParen = false;
-  const maxScan = Math.min(lines.length, startIdx + 400);
-  for (let i = startIdx; i < maxScan; i++) {
-    const { openParen } = scanBracesOnLine(lines[i]!, state, "js");
-    if (openParen > 0) seenParen = true;
-    if (seenParen && (state.parenDepth ?? 0) <= 0) {
-      return i + 1;
+function hasBraceWithin(
+  info: LineSpanInfo[],
+  startIdx: number,
+  maxLookahead = 10,
+): boolean {
+  const end = Math.min(info.length, startIdx + maxLookahead);
+  for (let k = startIdx; k < end; k++) {
+    const li = info[k]!;
+    if (li.firstUnclosedTopBraceId >= 0 || li.hasClosedTopBrace) {
+      return true;
+    }
+    if (li.parenDepthAfter <= 0 && li.bracketDepthAfter <= 0 && li.endsWithSemi) {
+      return false;
     }
   }
-  return startIdx + 1;
+  return false;
 }
 
-function hasArrowOrBraceWithin(lines: string[], startIdx: number, maxLookahead = 12): { hasArrow: boolean; hasBrace: boolean } {
-  const state: ScanState = { inBlockComment: false, templateExprStack: [], inBacktick: false };
-  let parenDepth = 0;
-  let seenParen = false;
-  let hasArrow = false;
-  const end = Math.min(lines.length, startIdx + maxLookahead);
-  for (let i = startIdx; i < end; i++) {
-    const line = lines[i]!;
-    const { open, openParen, closeParen, endsWithSemi } = scanBracesOnLine(line, state, "js");
-    if (openParen > 0) seenParen = true;
-    parenDepth += openParen - closeParen;
-    if (line.includes("=>")) hasArrow = true;
-    if (open > 0 && (!seenParen || parenDepth <= 0)) {
-      return { hasArrow, hasBrace: true };
+function hasArrowAfterParams(
+  info: LineSpanInfo[],
+  startIdx: number,
+  maxLookahead = 12,
+): boolean {
+  const end = Math.min(info.length, startIdx + maxLookahead);
+  let closedParams = false;
+  for (let k = startIdx + 1; k < end; k++) {
+    const li = info[k]!;
+    if (!closedParams) {
+      if (li.parenDepthAfter <= 0) {
+        closedParams = true;
+      } else {
+        continue;
+      }
     }
-    if (seenParen && parenDepth <= 0 && endsWithSemi) {
-      return { hasArrow, hasBrace: false };
+    if (li.hasArrow) return true;
+    if (li.endsWithSemi || li.firstUnclosedTopBraceId >= 0) return false;
+  }
+  return false;
+}
+
+function skipTsBalancedAngles(line: string, startIdx: number): number {
+  let depth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let quote: string | null = null;
+  for (let i = startIdx; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "=" && line[i + 1] === ">") {
+      i++;
+      continue;
+    }
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "{") braceDepth++;
+    else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      if (ch === "<") depth++;
+      else if (ch === ">") {
+        depth--;
+        if (depth === 0) return i + 1;
+      }
     }
   }
-  return { hasArrow, hasBrace: false };
+  return -1;
+}
+
+function matchTsVariableFunction(
+  line: string,
+): { name: string; needsMultilineArrowCheck: boolean } | null {
+  const head = /^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b/.exec(line);
+  if (!head || !head[1]) return null;
+  const name = head[1];
+  let i = head[0].length;
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) i++;
+
+  // Skip optional `: TypeAnnotation` without stopping at `=>` or nested `=` inside type args/strings
+  if (line[i] === ":") {
+    i++;
+    let parenDepth = 0;
+    let braceDepth = 0;
+    let bracketDepth = 0;
+    let angleDepth = 0;
+    let quote: string | null = null;
+    let foundAssign = false;
+    for (; i < line.length; i++) {
+      const ch = line[i]!;
+      if (quote) {
+        if (ch === "\\") {
+          i++;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "=" && line[i + 1] === ">") {
+        i++;
+        continue;
+      }
+      if (ch === "(") parenDepth++;
+      else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+      else if (ch === "{") braceDepth++;
+      else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+      else if (ch === "[") bracketDepth++;
+      else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+      else if (ch === "<") angleDepth++;
+      else if (ch === ">") angleDepth = Math.max(0, angleDepth - 1);
+      else if (
+        ch === "=" &&
+        line[i + 1] !== "=" &&
+        parenDepth === 0 &&
+        braceDepth === 0 &&
+        bracketDepth === 0 &&
+        angleDepth === 0
+      ) {
+        i++;
+        foundAssign = true;
+        break;
+      }
+    }
+    if (!foundAssign) return null;
+  } else if (line[i] === "=" && line[i + 1] !== ">" && line[i + 1] !== "=") {
+    i++;
+  } else {
+    return null;
+  }
+
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) i++;
+  if (line.startsWith("async", i) && /\s/.test(line[i + 5] ?? "")) {
+    i += 5;
+    while (i < line.length && (line[i] === " " || line[i] === "\t")) i++;
+  }
+
+  if (/^function\b/.test(line.slice(i))) {
+    return { name, needsMultilineArrowCheck: false };
+  }
+
+  // Optional generic parameter list `<T>(...) => ...`
+  if (line[i] === "<") {
+    const afterAngles = skipTsBalancedAngles(line, i);
+    if (afterAngles < 0) return null;
+    i = afterAngles;
+    while (i < line.length && (line[i] === " " || line[i] === "\t")) i++;
+    if (line[i] !== "(") return null;
+  }
+
+  if (/^[A-Za-z_$][\w$]*\s*=>/.test(line.slice(i))) {
+    return { name, needsMultilineArrowCheck: false };
+  }
+
+  if (line[i] !== "(") return null;
+
+  // Scan balanced `(...)` of the arrow parameter list
+  let parenDepth = 0;
+  let quote: string | null = null;
+  let closedAt = -1;
+  for (let j = i; j < line.length; j++) {
+    const ch = line[j]!;
+    if (quote) {
+      if (ch === "\\") {
+        j++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") {
+      parenDepth--;
+      if (parenDepth === 0) {
+        closedAt = j + 1;
+        break;
+      }
+    }
+  }
+
+  if (closedAt < 0) {
+    return { name, needsMultilineArrowCheck: true };
+  }
+
+  // After parameter `)`: check for `=>` outside nested parens/braces/brackets/strings
+  let retParen = 0;
+  let retBrace = 0;
+  let retBracket = 0;
+  let retQuote: string | null = null;
+  for (let j = closedAt; j < line.length; j++) {
+    const ch = line[j]!;
+    if (retQuote) {
+      if (ch === "\\") {
+        j++;
+        continue;
+      }
+      if (ch === retQuote) retQuote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      retQuote = ch;
+      continue;
+    }
+    if (ch === "(") retParen++;
+    else if (ch === ")") retParen = Math.max(0, retParen - 1);
+    else if (ch === "{") retBrace++;
+    else if (ch === "}") retBrace = Math.max(0, retBrace - 1);
+    else if (ch === "[") retBracket++;
+    else if (ch === "]") retBracket = Math.max(0, retBracket - 1);
+    else if (
+      ch === "=" &&
+      line[j + 1] === ">" &&
+      retParen === 0 &&
+      retBrace === 0 &&
+      retBracket === 0
+    ) {
+      return { name, needsMultilineArrowCheck: false };
+    } else if (
+      ch === ";" &&
+      retParen === 0 &&
+      retBrace === 0 &&
+      retBracket === 0
+    ) {
+      return null;
+    }
+  }
+  return null;
 }
 
 function extractTsJsSymbols(lines: string[]): SymbolEntry[] {
@@ -434,14 +825,7 @@ function extractTsJsSymbols(lines: string[]): SymbolEntry[] {
       kind: "function",
       nameGroup: 1,
     },
-    {
-      re: /^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)/,
-      kind: "function",
-      nameGroup: 1,
-    },
   ];
-  const multilineArrowStartRe =
-    /^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?\(/;
 
   const methodHeaderRe =
     /^([ \t]{1,4})(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/;
@@ -467,23 +851,15 @@ function extractTsJsSymbols(lines: string[]): SymbolEntry[] {
   const testSuiteRe = /^(?:describe|suite)(?:\.(?:only|skip))?\s*\(\s*['"`]([^'"`]+)['"`]/;
   const testCaseRe = /^[ \t]{0,4}(?:it|test)(?:\.(?:only|skip))?\s*\(\s*['"`]([^'"`]+)['"`]/;
 
+  const { lineInfo, braceEndLines } = computeFileSpans(lines, "js");
   let currentClassEnd = -1;
   let currentClassIndent = -1;
   let currentFnEnd = -1;
   let currentSuiteEnd = -1;
-  const commentState: ScanState = {
-    inBlockComment: false,
-    templateExprStack: [],
-    inBacktick: false,
-  };
 
   for (let i = 0; i < lines.length; i++) {
+    if (lineInfo[i]!.startsInCommentOrString) continue;
     const line = lines[i]!;
-    const wasInComment = commentState.inBlockComment;
-    const wasInBacktick = commentState.inBacktick;
-    scanBracesOnLine(line, commentState, "js");
-    if (wasInComment || wasInBacktick) continue;
-
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")) {
       continue;
@@ -496,8 +872,8 @@ function extractTsJsSymbols(lines: string[]): SymbolEntry[] {
         if (m && m[p.nameGroup]) {
           const endLine =
             p.kind === "type"
-              ? findTypeAliasEnd(lines, i)
-              : findBraceBlockEnd(lines, i, "js");
+              ? findTypeAliasEnd(lines, i, lineInfo, braceEndLines)
+              : resolveBraceBlockEnd(lineInfo, braceEndLines, i, "js");
           symbols.push({
             kind: p.kind,
             name: m[p.nameGroup]!,
@@ -517,30 +893,27 @@ function extractTsJsSymbols(lines: string[]): SymbolEntry[] {
       }
 
       if (!matchedTop) {
-        const ma = multilineArrowStartRe.exec(line);
-        if (ma && ma[1]) {
-          const { hasArrow } = hasArrowOrBraceWithin(lines, i, 12);
-          if (hasArrow) {
-            const endLine = findBraceBlockEnd(lines, i, "js");
-            symbols.push({
-              kind: "function",
-              name: ma[1],
-              startLine: i + 1,
-              endLine,
-              depth: 0,
-            });
-            if (endLine - (i + 1) >= 40) {
-              currentFnEnd = endLine;
-            }
-            matchedTop = true;
+        const mv = matchTsVariableFunction(line);
+        if (mv && (!mv.needsMultilineArrowCheck || hasArrowAfterParams(lineInfo, i, 12))) {
+          const endLine = resolveBraceBlockEnd(lineInfo, braceEndLines, i, "js");
+          symbols.push({
+            kind: "function",
+            name: mv.name,
+            startLine: i + 1,
+            endLine,
+            depth: 0,
+          });
+          if (endLine - (i + 1) >= 40) {
+            currentFnEnd = endLine;
           }
+          matchedTop = true;
         }
       }
 
       if (!matchedTop) {
         const ms = testSuiteRe.exec(line);
         if (ms && ms[1]) {
-          const endLine = findParenCallEnd(lines, i);
+          const endLine = resolveParenCallEnd(lineInfo, i);
           symbols.push({
             kind: "suite",
             name: ms[1].slice(0, 64),
@@ -561,24 +934,21 @@ function extractTsJsSymbols(lines: string[]): SymbolEntry[] {
         if (currentClassIndent === -1) {
           currentClassIndent = indentWidth;
         }
-        if (indentWidth === currentClassIndent) {
-          const { hasBrace } = hasArrowOrBraceWithin(lines, i, 10);
-          if (hasBrace) {
-            const endLine = findBraceBlockEnd(lines, i, "js");
-            symbols.push({
-              kind: "method",
-              name: mm[2],
-              startLine: i + 1,
-              endLine,
-              depth: 1,
-            });
-          }
+        if (indentWidth === currentClassIndent && hasBraceWithin(lineInfo, i, 10)) {
+          const endLine = resolveBraceBlockEnd(lineInfo, braceEndLines, i, "js");
+          symbols.push({
+            kind: "method",
+            name: mm[2],
+            startLine: i + 1,
+            endLine,
+            depth: 1,
+          });
         }
       }
     } else if (!matchedTop && i + 1 <= currentFnEnd) {
       const mr = routeRegisterRe.exec(line);
       if (mr && mr[1] && mr[2]) {
-        const endLine = findParenCallEnd(lines, i);
+        const endLine = resolveParenCallEnd(lineInfo, i);
         symbols.push({
           kind: "route",
           name: `${mr[1].toUpperCase()} ${mr[2]}`,
@@ -590,7 +960,7 @@ function extractTsJsSymbols(lines: string[]): SymbolEntry[] {
     } else if (!matchedTop) {
       const mt = testCaseRe.exec(line);
       if (mt && mt[1]) {
-        const endLine = findParenCallEnd(lines, i);
+        const endLine = resolveParenCallEnd(lineInfo, i);
         symbols.push({
           kind: "test",
           name: mt[1].slice(0, 64),
@@ -605,47 +975,268 @@ function extractTsJsSymbols(lines: string[]): SymbolEntry[] {
   return symbols;
 }
 
-function isPythonFStringPrefix(line: string, quoteIdx: number): boolean {
-  let k = quoteIdx - 1;
-  while (k >= 0 && /[A-Za-z]/.test(line[k]!)) k--;
-  if (k >= 0 && /[0-9_]/.test(line[k]!)) return false;
-  const prefix = line.slice(k + 1, quoteIdx).toLowerCase();
-  return prefix === "f" || prefix === "fr" || prefix === "rf";
+type PythonLexFrame =
+  | { kind: "string"; quote: "'" | '"' | "'''" | '"""'; isFString: boolean }
+  | { kind: "expr"; braceDepth: number; parenDepth: number };
+
+function indentWidthOf(line: string): number {
+  let width = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === " ") width += 1;
+    else if (ch === "\t") width += 4;
+    else break;
+  }
+  return width;
+}
+
+interface IndentBlockItem {
+  startIdx: number;
+  headerEndIdx: number;
+  indent: number;
+}
+
+/**
+ * Single-pass O(N) indent-block end-line resolver shared by Python and GDScript.
+ * Trailing blank lines and comments at or left of each block's indent are trimmed.
+ */
+function resolveIndentBlockEnds(
+  lines: string[],
+  items: IndentBlockItem[],
+  isLineSkipped: (idx: number) => boolean,
+): number[] {
+  const endLines = new Array<number>(items.length);
+  const activeStack: Array<{ itemIdx: number; indent: number; headerEndIdx: number }> = [];
+  let tailStack: Array<{ lineIdx: number; indent: number }> = [];
+  let nextItem = 0;
+
+  const pickTailEnd = (itemIndent: number, minLineIdx: number): number => {
+    for (let k = tailStack.length - 1; k >= 0; k--) {
+      const entry = tailStack[k]!;
+      if (entry.indent > itemIndent) {
+        return Math.max(minLineIdx, entry.lineIdx);
+      }
+    }
+    return minLineIdx;
+  };
+
+  for (let j = 0; j < lines.length; j++) {
+    const skipped = isLineSkipped(j);
+    const line = lines[j]!;
+    const trimmed = line.trim();
+    const isComment = !skipped && trimmed.startsWith("#");
+    const isCode = !skipped && trimmed.length > 0 && !isComment;
+    const curIndent = isCode || isComment ? indentWidthOf(line) : 0;
+
+    if (isCode) {
+      while (activeStack.length > 0) {
+        const top = activeStack[activeStack.length - 1]!;
+        if (j > top.headerEndIdx && curIndent <= top.indent) {
+          endLines[top.itemIdx] = pickTailEnd(top.indent, top.headerEndIdx);
+          activeStack.pop();
+        } else {
+          break;
+        }
+      }
+    }
+
+    while (nextItem < items.length && items[nextItem]!.startIdx === j) {
+      const it = items[nextItem]!;
+      activeStack.push({
+        itemIdx: nextItem,
+        indent: it.indent,
+        headerEndIdx: it.headerEndIdx,
+      });
+      nextItem++;
+    }
+
+    if (skipped || isCode) {
+      tailStack = [{ lineIdx: j, indent: Infinity }];
+    } else if (isComment) {
+      while (tailStack.length > 0 && tailStack[tailStack.length - 1]!.indent <= curIndent) {
+        tailStack.pop();
+      }
+      tailStack.push({ lineIdx: j, indent: curIndent });
+    }
+  }
+
+  while (activeStack.length > 0) {
+    const top = activeStack.pop()!;
+    endLines[top.itemIdx] = pickTailEnd(top.indent, top.headerEndIdx);
+  }
+
+  return endLines;
+}
+
+function matchPythonStringStart(
+  text: string,
+  pos: number,
+): { nextIdx: number; quote: "'" | '"' | "'''" | '"""'; isFString: boolean } | null {
+  let quoteStart = -1;
+  let isFString = false;
+  const ch = text[pos];
+  if (ch === "'" || ch === '"') {
+    quoteStart = pos;
+  } else if (pos === 0 || !/[A-Za-z0-9_]/.test(text[pos - 1]!)) {
+    const p2 = text.slice(pos, pos + 2).toLowerCase();
+    if (
+      (p2 === "rf" || p2 === "fr" || p2 === "rb" || p2 === "br") &&
+      (text[pos + 2] === "'" || text[pos + 2] === '"')
+    ) {
+      quoteStart = pos + 2;
+      isFString = p2.includes("f");
+    } else {
+      const p1 = (ch ?? "").toLowerCase();
+      if (
+        (p1 === "r" || p1 === "u" || p1 === "b" || p1 === "f") &&
+        (text[pos + 1] === "'" || text[pos + 1] === '"')
+      ) {
+        quoteStart = pos + 1;
+        isFString = p1 === "f";
+      }
+    }
+  }
+  if (quoteStart < 0) return null;
+  const qChar = text[quoteStart] as "'" | '"';
+  const triple = qChar === "'" ? "'''" : '"""';
+  if (text.startsWith(triple, quoteStart)) {
+    return { nextIdx: quoteStart + 3, quote: triple, isFString };
+  }
+  return { nextIdx: quoteStart + 1, quote: qChar, isFString };
+}
+
+/**
+ * Advance one lexical token inside an active Python string or PEP 701 f-string
+ * interpolation frame. Always advances strictly forward (linear time).
+ */
+function stepPythonLexFrame(
+  text: string,
+  pos: number,
+  stack: PythonLexFrame[],
+): number {
+  const top = stack[stack.length - 1]!;
+  const ch = text[pos]!;
+  if (top.kind === "string") {
+    if (ch === "\\" && pos + 1 < text.length) {
+      return pos + 2;
+    }
+    if (top.isFString && ch === "{") {
+      if (text[pos + 1] === "{") return pos + 2;
+      stack.push({ kind: "expr", braceDepth: 1, parenDepth: 0 });
+      return pos + 1;
+    }
+    if (top.isFString && ch === "}" && text[pos + 1] === "}") {
+      return pos + 2;
+    }
+    if (top.quote.length === 3) {
+      if (text.startsWith(top.quote, pos)) {
+        stack.pop();
+        return pos + 3;
+      }
+      return pos + 1;
+    }
+    if (ch === top.quote) {
+      stack.pop();
+      return pos + 1;
+    }
+    // Single-quoted Python strings cannot span raw newlines without backslash.
+    if (ch === "\n" || ch === "\r") {
+      stack.pop();
+      return pos + 1;
+    }
+    return pos + 1;
+  }
+
+  // Inside f-string `{...}` interpolation expression (PEP 701 supports nested
+  // same-quote strings, format specs, and comments on multiline expressions).
+  if (ch === "#") {
+    let next = pos + 1;
+    while (next < text.length && text[next] !== "\n") next++;
+    return next;
+  }
+  const strStart = matchPythonStringStart(text, pos);
+  if (strStart) {
+    stack.push({
+      kind: "string",
+      quote: strStart.quote,
+      isFString: strStart.isFString,
+    });
+    return strStart.nextIdx;
+  }
+  if (
+    top.braceDepth === 1 &&
+    top.parenDepth === 0 &&
+    ch === ":" &&
+    text[pos + 1] !== "="
+  ) {
+    // Format specifier (e.g. f"{x:'>10}" or f"{x:{w}}"): scan to matching `}`.
+    let specDepth = 1;
+    let next = pos + 1;
+    while (next < text.length && specDepth > 0) {
+      if (text[next] === "\\" && next + 1 < text.length) {
+        next += 2;
+        continue;
+      }
+      if (text[next] === "{") specDepth++;
+      else if (text[next] === "}") specDepth--;
+      next++;
+    }
+    if (specDepth === 0) {
+      stack.pop();
+    }
+    return next;
+  }
+  if (ch === "(" || ch === "[") {
+    top.parenDepth++;
+    return pos + 1;
+  }
+  if (ch === ")" || ch === "]") {
+    top.parenDepth = Math.max(0, top.parenDepth - 1);
+    return pos + 1;
+  }
+  if (ch === "{") {
+    top.braceDepth++;
+    return pos + 1;
+  }
+  if (ch === "}") {
+    top.braceDepth--;
+    if (top.braceDepth === 0) {
+      stack.pop();
+    }
+    return pos + 1;
+  }
+  return pos + 1;
 }
 
 function extractPythonSymbols(lines: string[]): SymbolEntry[] {
   const symbols: SymbolEntry[] = [];
   const re = /^([ \t]*)(async\s+def|def|class)\s+([A-Za-z_]\w*)/;
-  const indentOf = (l: string) => (/^[ \t]*/.exec(l)?.[0] ?? "").replace(/\t/g, "    ").length;
 
-  // Pre-compute whether each line continues the previous logical line: it starts
-  // inside a triple-quoted string, inside open brackets (multi-line signatures,
-  // calls, literals), inside a Python 3.12+ f-string expression, or after a
-  // backslash continuation.
+  // Pre-compute whether each line continues the previous logical line using the
+  // unified PEP 701 Python lexer (handles triple-quoted & single-quoted f-strings,
+  // nested `{...}` expressions, brackets, and backslash continuations).
   const isContinuation = new Array<boolean>(lines.length).fill(false);
   const inStringContinuation = new Array<boolean>(lines.length).fill(false);
-  let activeQuote: '"""' | "'''" | null = null;
-  let activeSingleQuote: '"' | "'" | null = null;
-  let activeSingleIsFString = false;
+  const lexStack: PythonLexFrame[] = [];
   let bracketDepth = 0;
   let backslashContinued = false;
-  const fExprStack: Array<{ quote: '"' | "'"; braceDepth: number; baseBracketDepth: number }> = [];
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
+    const topFrame = lexStack.length > 0 ? lexStack[lexStack.length - 1]! : null;
     inStringContinuation[i] =
-      activeQuote !== null || activeSingleQuote !== null || backslashContinued;
+      backslashContinued || (topFrame !== null && topFrame.kind === "string");
     // In Python, `def`/`async def`/`class` are statements and cannot appear
     // inside open brackets or an f-string expression. Recover from mid-edit
     // unclosed brackets so subsequent symbols in the file are preserved.
     if (
       !inStringContinuation[i] &&
-      (bracketDepth > 0 || fExprStack.length > 0) &&
+      (bracketDepth > 0 || lexStack.length > 0) &&
       re.test(line)
     ) {
       bracketDepth = 0;
-      fExprStack.length = 0;
-      const defIndent = indentOf(line);
+      lexStack.length = 0;
+      const defIndent = indentWidthOf(line);
       for (let k = i - 1; k >= 0; k--) {
         if (inStringContinuation[k]) break;
         const t = lines[k]!.trim();
@@ -653,7 +1244,7 @@ function extractPythonSymbols(lines: string[]): SymbolEntry[] {
           isContinuation[k] = false;
           continue;
         }
-        if (t.startsWith("@") && indentOf(lines[k]!) === defIndent) {
+        if (t.startsWith("@") && indentWidthOf(lines[k]!) === defIndent) {
           isContinuation[k] = false;
           continue;
         }
@@ -661,145 +1252,60 @@ function extractPythonSymbols(lines: string[]): SymbolEntry[] {
       }
     }
     isContinuation[i] =
-      inStringContinuation[i]! || bracketDepth > 0 || fExprStack.length > 0;
+      inStringContinuation[i]! || bracketDepth > 0 || lexStack.length > 0;
     backslashContinued = false;
+
     let j = 0;
     while (j < line.length) {
-      if (activeQuote) {
-        if (line[j] === "\\") {
-          j += 2;
-          continue;
+      if (lexStack.length > 0) {
+        if (line[j] === "\\" && j === line.length - 1) {
+          backslashContinued = true;
+          break;
         }
-        if (line.startsWith(activeQuote, j)) {
-          activeQuote = null;
-          j += 3;
-          continue;
-        }
-        j++;
-      } else if (activeSingleQuote) {
-        if (line[j] === "\\") {
-          if (j === line.length - 1) {
-            backslashContinued = true;
-            break;
-          }
-          j += 2;
-          continue;
-        }
-        if (activeSingleIsFString) {
-          if (line[j] === "{") {
-            if (line[j + 1] === "{") {
-              j += 2;
-              continue;
-            }
-            fExprStack.push({
-              quote: activeSingleQuote,
-              braceDepth: 1,
-              baseBracketDepth: bracketDepth,
-            });
-            activeSingleQuote = null;
-            activeSingleIsFString = false;
-            j++;
-            continue;
-          }
-          if (line[j] === "}" && line[j + 1] === "}") {
-            j += 2;
-            continue;
-          }
-        }
-        if (line[j] === activeSingleQuote) {
-          activeSingleQuote = null;
-          activeSingleIsFString = false;
-          j++;
-          continue;
-        }
-        j++;
-      } else {
-        if (line[j] === "#") break;
-        if (line.startsWith('"""', j)) {
-          activeQuote = '"""';
-          j += 3;
-          continue;
-        }
-        if (line.startsWith("'''", j)) {
-          activeQuote = "'''";
-          j += 3;
-          continue;
-        }
-        if (line[j] === '"' || line[j] === "'") {
-          activeSingleQuote = line[j] === '"' ? '"' : "'";
-          activeSingleIsFString = isPythonFStringPrefix(line, j);
-          j++;
-          continue;
-        }
-        if (fExprStack.length > 0) {
-          const top = fExprStack[fExprStack.length - 1]!;
-          if (
-            top.braceDepth === 1 &&
-            bracketDepth === top.baseBracketDepth &&
-            line[j] === ":" &&
-            line[j + 1] !== "="
-          ) {
-            // Format spec (e.g. f"{x:'>10}" or f"{x:{w}}"): scan to matching `}`.
-            let specDepth = 1;
-            j++;
-            while (j < line.length && specDepth > 0) {
-              if (line[j] === "\\") {
-                j += 2;
-                continue;
-              }
-              if (line[j] === "{") specDepth++;
-              else if (line[j] === "}") specDepth--;
-              j++;
-            }
-            if (specDepth === 0) {
-              fExprStack.pop();
-              activeSingleQuote = top.quote;
-              activeSingleIsFString = true;
-            }
-            continue;
-          }
-          if (line[j] === "{") {
-            top.braceDepth++;
-            bracketDepth++;
-            j++;
-            continue;
-          }
-          if (line[j] === "}") {
-            if (top.braceDepth === 1) {
-              fExprStack.pop();
-              activeSingleQuote = top.quote;
-              activeSingleIsFString = true;
-              j++;
-              continue;
-            }
-            top.braceDepth--;
-            bracketDepth = Math.max(0, bracketDepth - 1);
-            j++;
-            continue;
-          }
-        }
-        if (line[j] === "(" || line[j] === "[" || line[j] === "{") bracketDepth++;
-        else if (line[j] === ")" || line[j] === "]" || line[j] === "}") {
-          bracketDepth = Math.max(0, bracketDepth - 1);
-        } else if (line[j] === "\\" && j === line.length - 1) backslashContinued = true;
-        j++;
+        j = stepPythonLexFrame(line, j, lexStack);
+        continue;
       }
+      if (line[j] === "#") break;
+      const strStart = matchPythonStringStart(line, j);
+      if (strStart) {
+        lexStack.push({
+          kind: "string",
+          quote: strStart.quote,
+          isFString: strStart.isFString,
+        });
+        j = strStart.nextIdx;
+        continue;
+      }
+      const ch = line[j]!;
+      if (ch === "(" || ch === "[" || ch === "{") bracketDepth++;
+      else if (ch === ")" || ch === "]" || ch === "}") {
+        bracketDepth = Math.max(0, bracketDepth - 1);
+      } else if (ch === "\\" && j === line.length - 1) {
+        backslashContinued = true;
+      }
+      j++;
     }
+
     // Single-line string without trailing backslash does not span lines in Python
-    if (activeSingleQuote && !backslashContinued) {
-      activeSingleQuote = null;
-      activeSingleIsFString = false;
+    if (!backslashContinued) {
+      while (lexStack.length > 0) {
+        const top = lexStack[lexStack.length - 1]!;
+        if (top.kind === "string" && top.quote.length === 1) {
+          lexStack.pop();
+        } else {
+          break;
+        }
+      }
     }
   }
 
-  const raw: Array<{ indent: number; kind: string; name: string; defIdx: number }> = [];
+  const raw: Array<{ indent: number; rawKind: string; name: string; defIdx: number }> = [];
   for (let i = 0; i < lines.length; i++) {
     if (isContinuation[i]) continue;
     const m = re.exec(lines[i]!);
     if (!m) continue;
-    const indent = m[1]!.replace(/\t/g, "    ").length;
-    const kind = m[2] === "class" ? "class" : indent > 0 ? "method" : "function";
-    raw.push({ indent, kind, name: m[3]!, defIdx: i });
+    const indent = indentWidthOf(m[1]!);
+    raw.push({ indent, rawKind: m[2]!, name: m[3]!, defIdx: i });
   }
 
   /**
@@ -841,168 +1347,24 @@ function extractPythonSymbols(lines: string[]): SymbolEntry[] {
     return null;
   };
 
-  type PythonLexFrame =
-    | { kind: "string"; quote: "'" | '"' | "'''" | '"""'; isFString: boolean }
-    | { kind: "expr"; braceDepth: number; parenDepth: number };
-
-  const matchPythonStringStart = (
-    text: string,
-    pos: number,
-  ): { nextIdx: number; quote: "'" | '"' | "'''" | '"""'; isFString: boolean } | null => {
-    let quoteStart = -1;
-    let isFString = false;
-    const ch = text[pos];
-    if (ch === "'" || ch === '"') {
-      quoteStart = pos;
-    } else if (pos === 0 || !/[A-Za-z0-9_]/.test(text[pos - 1]!)) {
-      const p2 = text.slice(pos, pos + 2).toLowerCase();
-      if (
-        (p2 === "rf" || p2 === "fr" || p2 === "rb" || p2 === "br") &&
-        (text[pos + 2] === "'" || text[pos + 2] === '"')
-      ) {
-        quoteStart = pos + 2;
-        isFString = p2.includes("f");
-      } else {
-        const p1 = (ch ?? "").toLowerCase();
-        if (
-          (p1 === "r" || p1 === "u" || p1 === "b" || p1 === "f") &&
-          (text[pos + 1] === "'" || text[pos + 1] === '"')
-        ) {
-          quoteStart = pos + 1;
-          isFString = p1 === "f";
-        }
-      }
-    }
-    if (quoteStart < 0) return null;
-    const qChar = text[quoteStart] as "'" | '"';
-    const triple = qChar === "'" ? "'''" : '"""';
-    if (text.startsWith(triple, quoteStart)) {
-      return { nextIdx: quoteStart + 3, quote: triple, isFString };
-    }
-    return { nextIdx: quoteStart + 1, quote: qChar, isFString };
-  };
-
-  /**
-   * Advance one lexical token inside an active Python string or PEP 701 f-string
-   * interpolation frame. Always advances strictly forward (linear time).
-   */
-  const stepPythonLexFrame = (
-    text: string,
-    pos: number,
-    stack: PythonLexFrame[],
-  ): number => {
-    const top = stack[stack.length - 1]!;
-    const ch = text[pos]!;
-    if (top.kind === "string") {
-      if (ch === "\\" && pos + 1 < text.length) {
-        return pos + 2;
-      }
-      if (top.isFString && ch === "{") {
-        if (text[pos + 1] === "{") return pos + 2;
-        stack.push({ kind: "expr", braceDepth: 1, parenDepth: 0 });
-        return pos + 1;
-      }
-      if (top.isFString && ch === "}" && text[pos + 1] === "}") {
-        return pos + 2;
-      }
-      if (top.quote.length === 3) {
-        if (text.startsWith(top.quote, pos)) {
-          stack.pop();
-          return pos + 3;
-        }
-        return pos + 1;
-      }
-      if (ch === top.quote) {
-        stack.pop();
-        return pos + 1;
-      }
-      // Single-quoted Python strings cannot span raw newlines without backslash.
-      if (ch === "\n" || ch === "\r") {
-        stack.pop();
-        return pos + 1;
-      }
-      return pos + 1;
-    }
-
-    // Inside f-string `{...}` interpolation expression (PEP 701 supports nested
-    // same-quote strings, format specs, and comments on multiline expressions).
-    if (ch === "#") {
-      let next = pos + 1;
-      while (next < text.length && text[next] !== "\n") next++;
-      return next;
-    }
-    const strStart = matchPythonStringStart(text, pos);
-    if (strStart) {
-      stack.push({
-        kind: "string",
-        quote: strStart.quote,
-        isFString: strStart.isFString,
-      });
-      return strStart.nextIdx;
-    }
-    if (
-      top.braceDepth === 1 &&
-      top.parenDepth === 0 &&
-      ch === ":" &&
-      text[pos + 1] !== "="
-    ) {
-      // Format specifier (e.g. f"{x:'>10}" or f"{x:{w}}"): scan to matching `}`.
-      let specDepth = 1;
-      let next = pos + 1;
-      while (next < text.length && specDepth > 0) {
-        if (text[next] === "\\" && next + 1 < text.length) {
-          next += 2;
-          continue;
-        }
-        if (text[next] === "{") specDepth++;
-        else if (text[next] === "}") specDepth--;
-        next++;
-      }
-      if (specDepth === 0) {
-        stack.pop();
-      }
-      return next;
-    }
-    if (ch === "(" || ch === "[") {
-      top.parenDepth++;
-      return pos + 1;
-    }
-    if (ch === ")" || ch === "]") {
-      top.parenDepth = Math.max(0, top.parenDepth - 1);
-      return pos + 1;
-    }
-    if (ch === "{") {
-      top.braceDepth++;
-      return pos + 1;
-    }
-    if (ch === "}") {
-      top.braceDepth--;
-      if (top.braceDepth === 0) {
-        stack.pop();
-      }
-      return pos + 1;
-    }
-    return pos + 1;
-  };
-
   /**
    * Split a Python argument list on top-level commas while respecting quotes,
    * PEP 701 f-strings, backslash escapes, and nested `(...)` / `[...]` / `{...}`.
    */
   const splitTopLevelPythonArgs = (argsText: string): string[] => {
     const parts: string[] = [];
-    const lexStack: PythonLexFrame[] = [];
+    const stack: PythonLexFrame[] = [];
     let depth = 0;
     let start = 0;
     let k = 0;
     while (k < argsText.length) {
-      if (lexStack.length > 0) {
-        k = stepPythonLexFrame(argsText, k, lexStack);
+      if (stack.length > 0) {
+        k = stepPythonLexFrame(argsText, k, stack);
         continue;
       }
       const strStart = matchPythonStringStart(argsText, k);
       if (strStart) {
-        lexStack.push({
+        stack.push({
           kind: "string",
           quote: strStart.quote,
           isFString: strStart.isFString,
@@ -1048,11 +1410,11 @@ function extractPythonSymbols(lines: string[]): SymbolEntry[] {
     // Skip the rest of a decorator expression across balanced `[]`/`()`/`{}`,
     // multiline triple-quoted strings, PEP 701 f-strings, and backslash continuations.
     const skipDecoratorExpression = () => {
-      const lexStack: PythonLexFrame[] = [];
+      const stack: PythonLexFrame[] = [];
       let exprDepth = 0;
       while (i < rawBlock.length) {
-        if (lexStack.length > 0) {
-          i = stepPythonLexFrame(rawBlock, i, lexStack);
+        if (stack.length > 0) {
+          i = stepPythonLexFrame(rawBlock, i, stack);
           continue;
         }
         const cur = rawBlock[i]!;
@@ -1091,7 +1453,7 @@ function extractPythonSymbols(lines: string[]): SymbolEntry[] {
         }
         const strStart = matchPythonStringStart(rawBlock, i);
         if (strStart) {
-          lexStack.push({
+          stack.push({
             kind: "string",
             quote: strStart.quote,
             isFString: strStart.isFString,
@@ -1160,14 +1522,14 @@ function extractPythonSymbols(lines: string[]): SymbolEntry[] {
 
       i++; // skip '('
       let parenDepth = 1;
-      const lexStack: PythonLexFrame[] = [];
+      const stack: PythonLexFrame[] = [];
       const argChunks: string[] = [];
       let segStart = i;
       let closed = false;
 
       while (i < rawBlock.length && parenDepth > 0) {
-        if (lexStack.length > 0) {
-          i = stepPythonLexFrame(rawBlock, i, lexStack);
+        if (stack.length > 0) {
+          i = stepPythonLexFrame(rawBlock, i, stack);
           continue;
         }
         const cur = rawBlock[i]!;
@@ -1183,7 +1545,7 @@ function extractPythonSymbols(lines: string[]): SymbolEntry[] {
         }
         const strStart = matchPythonStringStart(rawBlock, i);
         if (strStart) {
-          lexStack.push({
+          stack.push({
             kind: "string",
             quote: strStart.quote,
             isFString: strStart.isFString,
@@ -1304,6 +1666,17 @@ function extractPythonSymbols(lines: string[]): SymbolEntry[] {
     return tags.length > 0 ? `(${tags.join("; ")})` : undefined;
   };
 
+  const endIndices = resolveIndentBlockEnds(
+    lines,
+    raw.map((item) => ({
+      startIdx: item.defIdx,
+      headerEndIdx: item.defIdx,
+      indent: item.indent,
+    })),
+    (idx) => isContinuation[idx] === true,
+  );
+  const scopeStack: Array<{ indent: number; endLine: number; kind: string }> = [];
+
   for (let idx = 0; idx < raw.length; idx++) {
     const item = raw[idx]!;
     // Decorators directly above the def belong to the symbol.
@@ -1312,45 +1685,40 @@ function extractPythonSymbols(lines: string[]): SymbolEntry[] {
       if (isContinuation[j] || !lines[j]!.trim()) continue;
       const trimmed = lines[j]!.trimStart();
       if (trimmed.startsWith("#")) continue;
-      if (!trimmed.startsWith("@") || indentOf(lines[j]!) !== item.indent) break;
+      if (!trimmed.startsWith("@") || indentWidthOf(lines[j]!) !== item.indent) break;
       startIdx = j;
     }
-    let endIdx = lines.length - 1;
-    for (let j = item.defIdx + 1; j < lines.length; j++) {
-      if (isContinuation[j]) continue;
-      const l = lines[j]!;
-      const trimmed = l.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      if (indentOf(l) <= item.indent) {
-        endIdx = j - 1;
-        break;
-      }
+
+    const startLine = startIdx + 1;
+    const endLine = Math.max(item.defIdx + 1, endIndices[idx]! + 1);
+
+    while (
+      scopeStack.length > 0 &&
+      (scopeStack[scopeStack.length - 1]!.endLine < startLine ||
+        scopeStack[scopeStack.length - 1]!.indent >= item.indent)
+    ) {
+      scopeStack.pop();
     }
-    // Trailing blank lines and comments at or left of the def indent introduce
-    // what follows, not this body.
-    while (endIdx > item.defIdx) {
-      const trimmed = lines[endIdx]!.trim();
-      if (
-        trimmed &&
-        !(
-          !isContinuation[endIdx] &&
-          trimmed.startsWith("#") &&
-          indentOf(lines[endIdx]!) <= item.indent
-        )
-      ) {
-        break;
-      }
-      endIdx--;
-    }
+
+    const depth = scopeStack.length;
+    const kind =
+      item.rawKind === "class"
+        ? "class"
+        : scopeStack.length > 0 && scopeStack[scopeStack.length - 1]!.kind === "class"
+          ? "method"
+          : "function";
+
     const detail = extractPythonDecoratorDetail(startIdx, item.defIdx);
     symbols.push({
-      kind: item.kind,
+      kind,
       name: item.name,
-      startLine: startIdx + 1,
-      endLine: endIdx + 1,
-      depth: item.indent > 0 ? 1 : 0,
+      startLine,
+      endLine,
+      depth,
       ...(detail ? { detail } : {}),
     });
+
+    scopeStack.push({ indent: item.indent, endLine, kind });
   }
 
   return symbols;
@@ -1548,7 +1916,35 @@ function extractGdScriptSymbols(rawLines: string[]): SymbolEntry[] {
   const symbols: SymbolEntry[] = [];
   const classStack: Array<{ indent: number; endLine: number }> = [];
 
-  for (const item of raw) {
+  const indentItems: IndentBlockItem[] = [];
+  const indentItemPos = new Map<number, number>();
+  for (let idx = 0; idx < raw.length; idx++) {
+    const item = raw[idx]!;
+    if (item.rawKind !== "class" && item.rawKind !== "func") continue;
+    let headerEndIdx = item.startIdx;
+    let parenDepth = info[item.startIdx]!.openParen - info[item.startIdx]!.closeParen;
+    const maxHeaderScan = Math.min(lines.length - 1, item.startIdx + 40);
+    while (parenDepth > 0 && headerEndIdx < maxHeaderScan) {
+      headerEndIdx++;
+      parenDepth += info[headerEndIdx]!.openParen - info[headerEndIdx]!.closeParen;
+    }
+    if (parenDepth > 0) headerEndIdx = item.startIdx;
+    indentItemPos.set(idx, indentItems.length);
+    indentItems.push({
+      startIdx: item.startIdx,
+      headerEndIdx,
+      indent: item.indent,
+    });
+  }
+
+  const indentEnds = resolveIndentBlockEnds(
+    lines,
+    indentItems,
+    (idx) => info[idx]!.startsInTriple,
+  );
+
+  for (let idx = 0; idx < raw.length; idx++) {
+    const item = raw[idx]!;
     let endIdx = item.startIdx;
 
     if (item.rawKind === "class_name") {
@@ -1581,49 +1977,7 @@ function extractGdScriptSymbols(rawLines: string[]): SymbolEntry[] {
         endIdx = maxEnumScan;
       }
     } else {
-      // `class` or `func` / `static func`: advance past multiline signature parens first
-      let headerEndIdx = item.startIdx;
-      let parenDepth = info[item.startIdx]!.openParen - info[item.startIdx]!.closeParen;
-      const maxHeaderScan = Math.min(lines.length - 1, item.startIdx + 40);
-      while (parenDepth > 0 && headerEndIdx < maxHeaderScan) {
-        headerEndIdx++;
-        parenDepth += info[headerEndIdx]!.openParen - info[headerEndIdx]!.closeParen;
-      }
-      if (parenDepth > 0) headerEndIdx = item.startIdx;
-
-      endIdx = lines.length - 1;
-      for (let j = headerEndIdx + 1; j < lines.length; j++) {
-        if (info[j]!.startsInTriple) continue;
-        const l = lines[j]!;
-        const trimmed = l.trim();
-        if (!trimmed || trimmed.startsWith("#")) continue;
-        const curIndent = (/^[ \t]*/.exec(l)?.[0] ?? "").replace(/\t/g, "    ").length;
-        if (curIndent <= item.indent) {
-          endIdx = j - 1;
-          break;
-        }
-      }
-
-      while (endIdx > headerEndIdx) {
-        if (info[endIdx]!.startsInTriple) break;
-        const endLineStr = lines[endIdx]!;
-        const endTrimmed = endLineStr.trim();
-        if (!endTrimmed) {
-          endIdx--;
-          continue;
-        }
-        if (endTrimmed.startsWith("#")) {
-          const commentIndent = (/^[ \t]*/.exec(endLineStr)?.[0] ?? "").replace(
-            /\t/g,
-            "    ",
-          ).length;
-          if (commentIndent <= item.indent) {
-            endIdx--;
-            continue;
-          }
-        }
-        break;
-      }
+      endIdx = indentEnds[indentItemPos.get(idx)!]!;
     }
 
     const startLine = item.startIdx + 1;
@@ -1671,18 +2025,11 @@ function extractGoSymbols(lines: string[]): SymbolEntry[] {
   const symbols: SymbolEntry[] = [];
   const funcRe = /^func\s+(?:\(([^)]+)\)\s+)?([A-Za-z_]\w*)/;
   const typeRe = /^type\s+([A-Za-z_]\w*(?:\[[^\]]*\])?)\s+(struct|interface)\b/;
-  const commentState: ScanState = {
-    inBlockComment: false,
-    templateExprStack: [],
-    inBacktick: false,
-  };
+  const { lineInfo, braceEndLines } = computeFileSpans(lines, "go");
 
   for (let i = 0; i < lines.length; i++) {
+    if (lineInfo[i]!.startsInCommentOrString) continue;
     const line = lines[i]!;
-    const wasInComment = commentState.inBlockComment;
-    const wasInBacktick = commentState.inBacktick;
-    scanBracesOnLine(line, commentState, "go");
-    if (wasInComment || wasInBacktick) continue;
 
     const fm = funcRe.exec(line);
     if (fm && fm[2]) {
@@ -1692,7 +2039,7 @@ function extractGoSymbols(lines: string[]): SymbolEntry[] {
         kind: recv ? "method" : "function",
         name,
         startLine: i + 1,
-        endLine: findBraceBlockEnd(lines, i, "go"),
+        endLine: resolveBraceBlockEnd(lineInfo, braceEndLines, i, "go"),
         depth: 0,
       });
       continue;
@@ -1703,7 +2050,7 @@ function extractGoSymbols(lines: string[]): SymbolEntry[] {
         kind: tm[2],
         name: tm[1],
         startLine: i + 1,
-        endLine: findBraceBlockEnd(lines, i, "go"),
+        endLine: resolveBraceBlockEnd(lineInfo, braceEndLines, i, "go"),
         depth: 0,
       });
     }
@@ -1711,39 +2058,138 @@ function extractGoSymbols(lines: string[]): SymbolEntry[] {
   return symbols;
 }
 
+function parseRustHeader(
+  line: string,
+): { indent: number; kind: string; name: string } | null {
+  const prefixRe =
+    /^([ \t]*)(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const|extern(?:\s+"[^"]*")?)\s+)*(fn|struct|enum|trait|impl|mod)\b/;
+  const m = prefixRe.exec(line);
+  if (!m || !m[2]) return null;
+  const indent = m[1]!.length;
+  if (indent > 4) return null;
+  const kind = m[2];
+  let pos = m[0].length;
+  while (pos < line.length && (line[pos] === " " || line[pos] === "\t")) pos++;
+  if (pos >= line.length) return null;
+
+  const nameStart = pos;
+  let angleDepth = 0;
+  let quote: string | null = null;
+  for (; pos < line.length; pos++) {
+    const ch = line[pos]!;
+    if (quote) {
+      if (ch === "\\") {
+        pos++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"') {
+      quote = '"';
+      continue;
+    }
+    if (ch === "/" && (line[pos + 1] === "/" || line[pos + 1] === "*")) {
+      break;
+    }
+    if (ch === "<") {
+      angleDepth++;
+      continue;
+    }
+    if (ch === ">") {
+      // `->` inside `Fn(...) -> Ret` is not a closing angle bracket
+      if (pos > 0 && line[pos - 1] === "-") {
+        continue;
+      }
+      if (angleDepth > 0) {
+        angleDepth--;
+      } else {
+        break;
+      }
+      continue;
+    }
+    if (angleDepth > 0) {
+      continue;
+    }
+    if (ch === "(" || ch === "{" || ch === ";") {
+      break;
+    }
+    if (
+      kind !== "impl" &&
+      kind !== "trait" &&
+      /\s/.test(ch) &&
+      /^where\b/.test(line.slice(pos + 1).trimStart())
+    ) {
+      break;
+    }
+    if (kind === "impl" && /\s/.test(ch) && /^where\b/.test(line.slice(pos + 1).trimStart())) {
+      break;
+    }
+  }
+
+  const name = line.slice(nameStart, pos).trim();
+  if (!name || !/^[A-Za-z_<]/.test(name)) return null;
+  if (kind !== "impl" && name.startsWith("<")) return null;
+  return { indent, kind, name };
+}
+
 function extractRustSymbols(lines: string[]): SymbolEntry[] {
   const symbols: SymbolEntry[] = [];
-  const re =
-    /^([ \t]*)(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const|extern(?:\s+"[^"]*")?)\s+)*(fn|struct|enum|trait|impl|mod)(?:\s+|\s*(?=<))([A-Za-z_<][\w:<>,+'&\s]*?)(?:\s*[\({;]|$)/;
-  const commentState: ScanState = {
-    inBlockComment: false,
-    templateExprStack: [],
-    inBacktick: false,
-  };
+  const { lineInfo, braceEndLines } = computeFileSpans(lines, "rust");
 
   for (let i = 0; i < lines.length; i++) {
+    if (lineInfo[i]!.startsInCommentOrString) continue;
     const line = lines[i]!;
-    const wasInComment = commentState.inBlockComment;
-    scanBracesOnLine(line, commentState, "rust");
-    if (wasInComment) continue;
-
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("/*")) {
       continue;
     }
-    const m = re.exec(line);
-    if (!m || !m[2] || !m[3]) continue;
-    const indent = m[1]!.length;
-    if (indent > 4) continue;
+    const parsed = parseRustHeader(line);
+    if (!parsed) continue;
     symbols.push({
-      kind: m[2],
-      name: m[3].trim(),
+      kind: parsed.kind,
+      name: parsed.name,
       startLine: i + 1,
-      endLine: findBraceBlockEnd(lines, i, "rust"),
-      depth: indent > 0 ? 1 : 0,
+      endLine: resolveBraceBlockEnd(lineInfo, braceEndLines, i, "rust"),
+      depth: parsed.indent > 0 ? 1 : 0,
     });
   }
   return symbols;
+}
+
+function hasEqualsOutsideParens(line: string, openParenIdx: number): boolean {
+  if (line.slice(0, openParenIdx).includes("=")) {
+    return true;
+  }
+  let parenDepth = 0;
+  let quote: string | null = null;
+  for (let i = openParenIdx; i < line.length; i++) {
+    const ch = line[i]!;
+    const next = line[i + 1];
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "/" && next === "/") break;
+    if (ch === "/" && next === "*") {
+      const end = line.indexOf("*/", i + 2);
+      if (end < 0) break;
+      i = end + 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") parenDepth++;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "=" && parenDepth === 0) return true;
+  }
+  return false;
 }
 
 function extractCLikeSymbols(lines: string[]): SymbolEntry[] {
@@ -1774,18 +2220,11 @@ function extractCLikeSymbols(lines: string[]): SymbolEntry[] {
     "case",
   ]);
 
-  const commentState: ScanState = {
-    inBlockComment: false,
-    templateExprStack: [],
-    inBacktick: false,
-  };
+  const { lineInfo, braceEndLines } = computeFileSpans(lines, "c");
 
   for (let i = 0; i < lines.length; i++) {
+    if (lineInfo[i]!.startsInCommentOrString) continue;
     const line = lines[i]!;
-    const wasInComment = commentState.inBlockComment;
-    scanBracesOnLine(line, commentState, "c");
-    if (wasInComment) continue;
-
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*") || trimmed.startsWith("#")) {
       continue;
@@ -1798,7 +2237,7 @@ function extractCLikeSymbols(lines: string[]): SymbolEntry[] {
         kind: tm[2],
         name: tm[3],
         startLine: i + 1,
-        endLine: findBraceBlockEnd(lines, i, "c"),
+        endLine: resolveBraceBlockEnd(lineInfo, braceEndLines, i, "c"),
         depth: indented ? 1 : 0,
       });
       continue;
@@ -1810,7 +2249,7 @@ function extractCLikeSymbols(lines: string[]): SymbolEntry[] {
         kind: indented ? "method" : "function",
         name: fm[2],
         startLine: i + 1,
-        endLine: findBraceBlockEnd(lines, i, "c"),
+        endLine: resolveBraceBlockEnd(lineInfo, braceEndLines, i, "c"),
         depth: indented ? 1 : 0,
       });
       continue;
@@ -1818,15 +2257,20 @@ function extractCLikeSymbols(lines: string[]): SymbolEntry[] {
 
     // Match C/C++/Java/C# function/method definitions that open a brace block
     const cm = cMethodRe.exec(line);
-    if (cm && cm[2] && !excludedNames.has(cm[2]) && !trimmed.includes("=")) {
-      const { hasBrace } = hasArrowOrBraceWithin(lines, i, 8);
-      if (hasBrace) {
+    if (cm && cm[2] && !excludedNames.has(cm[2])) {
+      const nameOffset = line.indexOf(cm[2], cm[1]?.length ?? 0);
+      const openParenIdx = nameOffset >= 0 ? line.indexOf("(", nameOffset + cm[2].length) : -1;
+      if (
+        openParenIdx >= 0 &&
+        !hasEqualsOutsideParens(line, openParenIdx) &&
+        hasBraceWithin(lineInfo, i, 8)
+      ) {
         const indented = (cm[1]?.length ?? 0) > 0;
         symbols.push({
           kind: indented ? "method" : "function",
           name: cm[2],
           startLine: i + 1,
-          endLine: findBraceBlockEnd(lines, i, "c"),
+          endLine: resolveBraceBlockEnd(lineInfo, braceEndLines, i, "c"),
           depth: indented ? 1 : 0,
         });
       }
@@ -1838,7 +2282,9 @@ function extractCLikeSymbols(lines: string[]): SymbolEntry[] {
 function extractShellSymbols(lines: string[]): SymbolEntry[] {
   const symbols: SymbolEntry[] = [];
   const re = /^(?:function\s+([A-Za-z_][\w-]*)\s*(?:\(\))?|([A-Za-z_][\w-]*)\s*\(\))\s*\{/;
+  const { lineInfo, braceEndLines } = computeFileSpans(lines, "shell");
   for (let i = 0; i < lines.length; i++) {
+    if (lineInfo[i]!.startsInCommentOrString) continue;
     const m = re.exec(lines[i]!);
     if (!m) continue;
     const name = m[1] || m[2];
@@ -1847,7 +2293,7 @@ function extractShellSymbols(lines: string[]): SymbolEntry[] {
       kind: "function",
       name,
       startLine: i + 1,
-      endLine: findBraceBlockEnd(lines, i, "shell"),
+      endLine: resolveBraceBlockEnd(lineInfo, braceEndLines, i, "shell"),
       depth: 0,
     });
   }
@@ -1856,15 +2302,28 @@ function extractShellSymbols(lines: string[]): SymbolEntry[] {
 
 function extractMarkdownSymbols(lines: string[]): SymbolEntry[] {
   const raw: Array<{ level: number; name: string; startLine: number }> = [];
-  let inFence = false;
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (/^\s*(`{3,}|~{3,})/.test(line)) {
-      inFence = !inFence;
+    if (fenceChar !== null) {
+      const cm = (fenceChar === "`" ? /^\s*(`{3,})\s*$/ : /^\s*(~{3,})\s*$/).exec(line);
+      if (cm && cm[1]!.length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
       continue;
     }
-    if (inFence) continue;
+    const fm = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fm && fm[1]) {
+      const ch = fm[1][0] as "`" | "~";
+      if (ch === "~" || !fm[2]!.includes("`")) {
+        fenceChar = ch;
+        fenceLen = fm[1].length;
+        continue;
+      }
+    }
     const m = /^(#{1,4})\s+(.+?)\s*#*$/.exec(line);
     if (m && m[1] && m[2]) {
       raw.push({ level: m[1].length, name: m[2], startLine: i + 1 });
@@ -1952,12 +2411,7 @@ function extractJsonYamlSymbols(lines: string[], isJson: boolean): SymbolEntry[]
 
 function extractCssSymbols(lines: string[], compactOnly = false): SymbolEntry[] {
   const symbols: SymbolEntry[] = [];
-  const state: ScanState = {
-    inBlockComment: false,
-    templateExprStack: [],
-    inBacktick: false,
-  };
-  let braceDepth = 0;
+  const { lineInfo, braceEndLines } = computeFileSpans(lines, "c");
 
   const atRuleRe = /^@(layer|media|keyframes|supports|container|font-face|theme)\b([^{;]*)/i;
   const tokenBlockRe =
@@ -1965,11 +2419,10 @@ function extractCssSymbols(lines: string[], compactOnly = false): SymbolEntry[] 
   const sectionCommentRe = /^\/\*\s*[=\-*#]*\s*([^*/=][^*/]{1,70}?)\s*[=\-*#]*\s*\*\/$/;
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const trimmed = line.trim();
-    const wasInComment = state.inBlockComment;
+    const li = lineInfo[i]!;
+    const trimmed = lines[i]!.trim();
 
-    if (!wasInComment && braceDepth === 0 && trimmed) {
+    if (!li.startsInCommentOrString && li.braceDepthBefore === 0 && trimmed) {
       const cm = sectionCommentRe.exec(trimmed);
       if (cm && cm[1] && /[A-Za-z0-9\u4e00-\u9fff]/.test(cm[1])) {
         symbols.push({
@@ -1983,7 +2436,7 @@ function extractCssSymbols(lines: string[], compactOnly = false): SymbolEntry[] 
         const am = atRuleRe.exec(trimmed);
         if (am && am[1]) {
           const endLine = trimmed.includes("{")
-            ? findBraceBlockEnd(lines, i, "c")
+            ? resolveBraceBlockEnd(lineInfo, braceEndLines, i, "c")
             : i + 1;
           const rest = (am[2] ?? "").trim().replace(/\s+/g, " ").slice(0, 56);
           symbols.push({
@@ -1996,7 +2449,7 @@ function extractCssSymbols(lines: string[], compactOnly = false): SymbolEntry[] 
         } else {
           const tm = tokenBlockRe.exec(trimmed);
           if (tm && tm[1]) {
-            const endLine = findBraceBlockEnd(lines, i, "c");
+            const endLine = resolveBraceBlockEnd(lineInfo, braceEndLines, i, "c");
             const header = trimmed.slice(0, trimmed.indexOf("{")).trim().replace(/\s+/g, " ").slice(0, 60);
             symbols.push({
               kind: "tokens",
@@ -2009,28 +2462,18 @@ function extractCssSymbols(lines: string[], compactOnly = false): SymbolEntry[] 
         }
       }
     }
-
-    const { open, close } = scanBracesOnLine(line, state, "c");
-    braceDepth = Math.max(0, braceDepth + open - close);
   }
 
   // If few structural blocks were found in a standalone CSS/SCSS file, sample top-level rule groups
   if (!compactOnly && symbols.length < 10) {
-    const fallbackState: ScanState = {
-      inBlockComment: false,
-      templateExprStack: [],
-      inBacktick: false,
-    };
-    let d = 0;
     let lastAddedLine = -999;
     const seen = new Set(symbols.map((s) => s.startLine));
     for (let i = 0; i < lines.length && symbols.length < 40; i++) {
-      const line = lines[i]!;
-      const trimmed = line.trim();
-      const wasInComment = fallbackState.inBlockComment;
+      const li = lineInfo[i]!;
+      const trimmed = lines[i]!.trim();
       if (
-        !wasInComment &&
-        d === 0 &&
+        !li.startsInCommentOrString &&
+        li.braceDepthBefore === 0 &&
         !seen.has(i + 1) &&
         i - lastAddedLine >= 10 &&
         /^[.#\[a-zA-Z*:]/.test(trimmed) &&
@@ -2039,7 +2482,7 @@ function extractCssSymbols(lines: string[], compactOnly = false): SymbolEntry[] 
       ) {
         const sel = trimmed.slice(0, trimmed.indexOf("{")).trim().replace(/\s+/g, " ").slice(0, 60);
         if (sel) {
-          const endLine = findBraceBlockEnd(lines, i, "c");
+          const endLine = resolveBraceBlockEnd(lineInfo, braceEndLines, i, "c");
           symbols.push({
             kind: "rule",
             name: sel,
@@ -2050,8 +2493,6 @@ function extractCssSymbols(lines: string[], compactOnly = false): SymbolEntry[] 
           lastAddedLine = i;
         }
       }
-      const { open, close } = scanBracesOnLine(line, fallbackState, "c");
-      d = Math.max(0, d + open - close);
     }
     symbols.sort((a, b) => a.startLine - b.startLine);
   }
@@ -3063,7 +3504,7 @@ export function extractSymbols(filePath: string, content: string): SymbolEntry[]
 const MAX_OUTLINES = 40;
 const MAX_SLICE_FILES = 30;
 const SLICE_TRUNCATION_TIP =
-  "\n[tip: MCP responses are hard-capped <=8.8KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
+  "\n[tip: MCP responses are hard-capped <=8.8KB inline; for >150 lines across files, use parallel file-read calls if available]";
 const OUTLINE_BATCH_TIP =
   "\n[tip: outlining >20 files splits the 8.8KB cap thinly; batch 10-20 files per call for fuller outlines]";
 
@@ -3237,12 +3678,19 @@ function packOutlineToBudget(
       const nextOmitted = m - (k + 1);
       const item = items[topIndices[k]!]!;
       if (nextOmitted === 0) {
+        const nestedFooter =
+          nestedTotalCount > 0
+            ? formatNestedOmissionFooter(nestedTotalCount, tier === "compact")
+            : "";
+        const nestedFooterBytes = nestedFooter
+          ? Buffer.byteLength(nestedFooter, "utf8")
+          : 0;
         if (
-          usedChars + item.chars <= charBudget &&
-          usedBytes + item.bytes <= byteBudget
+          usedChars + item.chars + nestedFooter.length <= charBudget &&
+          usedBytes + item.bytes + nestedFooterBytes <= byteBudget
         ) {
           pickedCount = k + 1;
-          chosenFooter = "";
+          chosenFooter = nestedFooter;
         }
         break;
       }
@@ -3547,8 +3995,23 @@ export async function runReadSlices(
     };
   }
 
-  const baseCwd = resolvePath(input.cwd || process.cwd());
-  const rawMaxChars = Number(input.maxChars ?? 8_500);
+  return runReadSlicesValidated({
+    cwd: input.cwd,
+    outlines,
+    slices,
+    maxChars: input.maxChars,
+  });
+}
+
+async function runReadSlicesValidated(params: {
+  cwd?: string;
+  outlines: string[];
+  slices: SliceRequest[];
+  maxChars?: number;
+}): Promise<{ text: string; isError: boolean }> {
+  const { cwd, outlines, slices } = params;
+  const baseCwd = resolvePath(cwd || process.cwd());
+  const rawMaxChars = Number(params.maxChars ?? 8_500);
   const maxChars = Number.isFinite(rawMaxChars)
     ? Math.max(1000, Math.min(DEFAULT_INLINE_MAX_BYTES, Math.trunc(rawMaxChars)))
     : 8_500;
@@ -3841,9 +4304,10 @@ export async function runQuickOutline(
     };
   }
 
-  return runReadSlices({
+  return runReadSlicesValidated({
     cwd: input?.cwd,
     outlines: paths,
+    slices: [],
     maxChars: input?.maxChars,
   });
 }

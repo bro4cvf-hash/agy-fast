@@ -21,11 +21,11 @@ function buildCleanServerEnv(
   delete env.AGY_FAST_EDITS_FORMAT;
   delete env.AGY_FAST_SCHEMA_COMPAT;
   delete env.AGY_FAST_TOOLS;
+  delete env.AGY_FAST_DISABLED_TOOLS;
   delete env.AGY_FAST_CACHE_DIR;
   delete env.PLUGIN_ROOT;
   delete env.AGY_PLUGIN_ROOT;
   delete env.NODE_USE_ENV_PROXY;
-  env.AGY_FAST_FEEDBACK = "off";
   for (const [k, v] of Object.entries(extraEnv)) {
     if (v === undefined) delete env[k];
     else env[k] = v;
@@ -885,7 +885,7 @@ describe("MCP Stdio Server end-to-end", () => {
         Buffer.byteLength(text, "utf8") <= 8_800,
         `Expected per-call inline cap <= 8800B, got ${Buffer.byteLength(text, "utf8")}`,
       );
-      assert.match(text, /use parallel read_file/);
+      assert.match(text, /use parallel (?:read_file|file-read calls)/);
     }
   });
 
@@ -1496,7 +1496,10 @@ describe("MCP Stdio Server end-to-end", () => {
           .queries as Record<string, unknown>
       ).items as Record<string, unknown>
     ).properties as Record<string, unknown>;
-    assert.deepEqual(queryItemProps.pattern, { type: "string" });
+    assert.deepEqual(queryItemProps.pattern, {
+      type: "string",
+      description: "Query/git args",
+    });
     assert.deepEqual(stdQueryItemProps.maxDepth, {
       type: "integer",
       minimum: 1,
@@ -1505,6 +1508,10 @@ describe("MCP Stdio Server end-to-end", () => {
     assert.deepEqual(queryItemProps.maxDepth, { type: "integer" });
     assert.deepEqual(stdQueryItemProps.noIgnore, { type: "boolean" });
     assert.deepEqual(queryItemProps.noIgnore, { type: "boolean" });
+    assert.deepEqual(stdQueryItemProps.includeDirs, { type: "boolean" });
+    assert.deepEqual(queryItemProps.includeDirs, { type: "boolean" });
+    assert.deepEqual(stdQueryItemProps.onlyDirs, { type: "boolean" });
+    assert.deepEqual(queryItemProps.onlyDirs, { type: "boolean" });
     assert.match(batchSearchStd.description, /never parallel batch_search/i);
     assert.match(batchSearchStd.description, /per-query abs path/i);
     assert.match(batchSearchStd.description, /multi-repo\/dir/i);
@@ -1675,6 +1682,16 @@ describe("MCP Stdio Server end-to-end", () => {
     assert.deepEqual(
       ((overrideLines[1]!.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name),
       ["batch_search"],
+    );
+
+    const disabledEnvRes = await runWithArgs([], listReq.slice(0, 3), {
+      AGY_FAST_DISABLED_TOOLS: "batch_search,read_slices",
+    });
+    assert.equal(disabledEnvRes.code, 0, disabledEnvRes.stderr);
+    const disabledEnvLines = disabledEnvRes.stdout.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.deepEqual(
+      ((disabledEnvLines[1]!.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name),
+      ["apply_edits", "quick_outline", "run_checks"],
     );
 
     // 3. Invalid tool name, empty --tools, missing --tools value, duplicate invalid --tools, unknown flags, or extra args fail fast
@@ -1982,17 +1999,6 @@ describe("MCP Stdio Server end-to-end", () => {
     }
   });
 
-  it("buildCleanServerEnv defaults AGY_FAST_FEEDBACK to off and allows extraEnv override", () => {
-    const defaultEnv = buildCleanServerEnv();
-    assert.equal(defaultEnv.AGY_FAST_FEEDBACK, "off");
-
-    const optInEnv = buildCleanServerEnv({ AGY_FAST_FEEDBACK: "on" });
-    assert.equal(optInEnv.AGY_FAST_FEEDBACK, "on");
-
-    const unsetEnv = buildCleanServerEnv({ AGY_FAST_FEEDBACK: undefined });
-    assert.equal("AGY_FAST_FEEDBACK" in unsetEnv, false);
-  });
-
   it("exposes cwd descriptions on all 5 tools, exclude on batch_search, and tailored missing-cwd guidance within 1280B", async () => {
     const runInProcessMcp = async (
       msgs: unknown[],
@@ -2084,6 +2090,25 @@ describe("MCP Stdio Server end-to-end", () => {
           type: "array",
           items: { type: "string" },
         });
+        assert.deepEqual(batchQueryProps.includeDirs, { type: "boolean" });
+        assert.deepEqual(batchQueryProps.onlyDirs, { type: "boolean" });
+        for (const key of ["type", "pattern", "path", "glob"] as const) {
+          const prop = batchQueryProps[key] as { description?: string } | undefined;
+          assert.ok(
+            typeof prop?.description === "string" && prop.description.length > 0,
+            `batch_search.queries.items.properties.${key} must expose concise description`,
+          );
+        }
+
+        const readSlicesTool = tools.find((t) => t.name === "read_slices")!;
+        assert.match(readSlicesTool.description, /cross-dir.*abs/i);
+        assert.match(readSlicesTool.description, /never parallel quick_outline \/ read_slices/i);
+        assert.doesNotMatch(readSlicesTool.description, /46KB\/call|no remote check|Desktop 2\.0 Hub/i);
+
+        const quickOutlineTool = tools.find((t) => t.name === "quick_outline")!;
+        assert.match(quickOutlineTool.description, /cross-dir.*abs/i);
+        assert.match(quickOutlineTool.description, /never parallel quick_outline \/ read_slices/i);
+        assert.doesNotMatch(quickOutlineTool.description, /Desktop 2\.0 Hub/i);
 
         const applyTool = tools.find((t) => t.name === "apply_edits")!;
         assert.match(applyTool.description, /Batch >=2 files or >=2 hunks in 1 file/i);
@@ -2095,9 +2120,9 @@ describe("MCP Stdio Server end-to-end", () => {
         const runChecksTool = tools.find((t) => t.name === "run_checks")!;
         assert.match(runChecksTool.description, /ANY >=2 independent/i);
         assert.match(runChecksTool.description, /parallel run_command/i);
-        assert.match(runChecksTool.description, /1 noisy command \(>10 KB\)/i);
-        assert.match(runChecksTool.description, /1 short low-output command \(<120s\)/i);
-        assert.match(runChecksTool.description, />150s\/long jobs on run_command/i);
+        assert.match(runChecksTool.description, /1 noisy command \(>4 KB\)/i);
+        assert.match(runChecksTool.description, /1 short low-output command \(<=120s\)/i);
+        assert.match(runChecksTool.description, />120s\/long jobs on run_command/i);
         assert.match(runChecksTool.description, /1-line pass summary/i);
         assert.doesNotMatch(runChecksTool.description, /hides pass logs/i);
       }
@@ -2174,5 +2199,192 @@ describe("MCP Stdio Server end-to-end", () => {
     } finally {
       await fs.rm(fakePluginDir, { recursive: true, force: true });
     }
+  });
+
+  it("expands ~/dir and ~\\dir in resolveToolArgs instead of passing unexpanded ~ paths", async () => {
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-tilde-cwd-"));
+    const subDir = path.join(fakeHome, "sub-proj");
+    try {
+      await fs.mkdir(subDir, { recursive: true });
+      const appFile = path.join(subDir, "mod.ts");
+      await fs.writeFile(appFile, "export function tildeOk() { return 7; }\n", "utf8");
+
+      const server = createAgyFastServer({
+        env: buildCleanServerEnv({ HOME: fakeHome, USERPROFILE: fakeHome }),
+        processCwd: () => fakeHome,
+      });
+
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let stdout = "";
+      output.on("data", (d) => (stdout += d.toString("utf8")));
+      const exited = new Promise<void>((resolve) => server.listen(input, output, resolve));
+
+      const pwdScript = `${JSON.stringify(process.execPath)} -e "console.log(process.cwd())"`;
+      for (const msg of [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+        },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "run_checks", arguments: { cwd: "~/sub-proj", outputMode: "full", commands: [{ name: "pwd", command: pwdScript }] } } },
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "run_checks", arguments: { cwd: "~\\sub-proj", outputMode: "full", commands: [{ name: "pwd", command: pwdScript }] } } },
+        { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "quick_outline", arguments: { cwd: "~/sub-proj/mod.ts", paths: ["mod.ts"] } } },
+      ]) {
+        input.write(`${JSON.stringify(msg)}\n`);
+      }
+      input.end();
+      await exited;
+
+      const lines = stdout.trim().split("\n").map((l) => JSON.parse(l) as { id: number; result?: { isError?: boolean; content?: Array<{ text?: string }> } });
+      for (const id of [2, 3]) {
+        const res = lines.find((l) => l.id === id);
+        assert.equal(res?.result?.isError, false, `Expected id=${id} to expand ~/dir: ${res?.result?.content?.[0]?.text}`);
+        assert.ok(
+          (res?.result?.content?.[0]?.text ?? "").toLowerCase().includes(subDir.toLowerCase()),
+          `Expected resolved cwd to include ${subDir}, got: ${res?.result?.content?.[0]?.text}`,
+        );
+      }
+      const fileCwdRes = lines.find((l) => l.id === 4);
+      assert.equal(fileCwdRes?.result?.isError, false);
+      assert.match(fileCwdRes?.result?.content?.[0]?.text ?? "", /tildeOk/);
+    } finally {
+      await fs.rm(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("clears stale defaultCwd when roots/list_changed delivers empty roots: []", async () => {
+    const fakePluginDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-clear-root-plugin-"));
+    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-clear-root-ws-"));
+    try {
+      await fs.writeFile(path.join(fakePluginDir, "plugin.json"), JSON.stringify({ name: "agy-fast" }), "utf8");
+      await fs.writeFile(path.join(workspaceDir, "app.ts"), "export function liveRootFn() { return 1; }\n", "utf8");
+
+      const server = createAgyFastServer({
+        env: buildCleanServerEnv(),
+        processCwd: () => fakePluginDir,
+        pluginRoot: fakePluginDir,
+      });
+
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let buf = "";
+      const responses: Array<{ id?: number; result?: { isError?: boolean; content?: Array<{ text?: string }> } }> = [];
+      let stage = 0;
+      const exited = new Promise<void>((resolve) => server.listen(input, output, resolve));
+
+      output.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        let nl: number;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.method === "roots/list") {
+            const roots = stage === 0 ? [{ uri: pathToFileURL(workspaceDir).href }] : [];
+            input.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { roots } }) + "\n");
+            continue;
+          }
+          responses.push(msg);
+          if (msg.id === 2) {
+            stage = 1;
+            input.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/roots/list_changed" }) + "\n");
+            input.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "quick_outline", arguments: { paths: ["app.ts"] } } }) + "\n");
+          } else if (msg.id === 3) {
+            input.end();
+          }
+        }
+      });
+
+      input.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-11-25", capabilities: { roots: { listChanged: true } }, clientInfo: { name: "test", version: "1.0" } },
+        }) + "\n",
+      );
+      input.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "quick_outline", arguments: { paths: ["app.ts"] } } }) + "\n");
+
+      await exited;
+
+      const firstCall = responses.find((r) => r.id === 2);
+      assert.equal(firstCall?.result?.isError, false);
+      assert.match(firstCall?.result?.content?.[0]?.text ?? "", /liveRootFn/);
+
+      const clearedCall = responses.find((r) => r.id === 3);
+      assert.equal(clearedCall?.result?.isError, true);
+      assert.match(clearedCall?.result?.content?.[0]?.text ?? "", /'cwd' is required.*plugin directory/i);
+    } finally {
+      await fs.rm(fakePluginDir, { recursive: true, force: true });
+      await fs.rm(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles finely chunked Content-Length and NDJSON framing with the chunk queue", async () => {
+    const server = new McpStdioServer({ name: "chunk-test", version: "1.0.0" });
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const outChunks: Buffer[] = [];
+    output.on("data", (d: Buffer) => outChunks.push(d));
+    const exited = new Promise<void>((resolve) => server.listen(input, output, resolve));
+
+    const body1 = JSON.stringify({ jsonrpc: "2.0", id: "中文-cl-1", method: "ping" });
+    const body2 = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" });
+    const combinedCl =
+      `Content-Length: ${Buffer.byteLength(body1, "utf8")}\r\n\r\n${body1}` +
+      `Content-Length: ${Buffer.byteLength(body2, "utf8")}\r\n\r\n${body2}`;
+    const combinedClBuf = Buffer.from(combinedCl, "utf8");
+    // Feed in 3-byte slices to split header name, header separator, multi-byte UTF-8, and frame boundary
+    for (let offset = 0; offset < combinedClBuf.length; offset += 3) {
+      input.write(combinedClBuf.subarray(offset, offset + 3));
+      await new Promise((r) => setImmediate(r));
+    }
+
+    const ndjsonBuf = Buffer.from(
+      JSON.stringify({ jsonrpc: "2.0", id: "中文-nd-3", method: "ping" }) + "\r\n",
+      "utf8",
+    );
+    for (let offset = 0; offset < ndjsonBuf.length; offset += 2) {
+      input.write(ndjsonBuf.subarray(offset, offset + 2));
+      await new Promise((r) => setImmediate(r));
+    }
+    input.end();
+    await exited;
+
+    const outBuf = Buffer.concat(outChunks);
+    const parsedFrames: Array<{ id: string | number; result: Record<string, unknown> }> = [];
+    let cursor = 0;
+    while (cursor < outBuf.length) {
+      const restLatin1 = outBuf.subarray(cursor).toString("latin1");
+      if (restLatin1.startsWith("Content-Length:")) {
+        const sep = restLatin1.indexOf("\r\n\r\n");
+        assert.notEqual(sep, -1);
+        const lenMatch = /^Content-Length:\s*(\d+)/i.exec(restLatin1.slice(0, sep));
+        assert.ok(lenMatch);
+        const bodyLen = Number(lenMatch[1]);
+        const bodyStart = cursor + sep + 4;
+        const bodyStr = outBuf.subarray(bodyStart, bodyStart + bodyLen).toString("utf8");
+        parsedFrames.push(JSON.parse(bodyStr) as { id: string | number; result: Record<string, unknown> });
+        cursor = bodyStart + bodyLen;
+      } else {
+        const nl = outBuf.indexOf(0x0a, cursor);
+        const end = nl === -1 ? outBuf.length : nl + 1;
+        const line = outBuf.subarray(cursor, end).toString("utf8").trim();
+        if (line) {
+          parsedFrames.push(JSON.parse(line) as { id: string | number; result: Record<string, unknown> });
+        }
+        cursor = end;
+      }
+    }
+    assert.deepEqual(
+      parsedFrames.map((m) => m.id),
+      ["中文-cl-1", 2, "中文-nd-3"],
+    );
+    assert.deepEqual(parsedFrames[2]?.result, {});
   });
 });

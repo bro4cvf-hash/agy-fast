@@ -1679,4 +1679,91 @@ describe("run_checks", () => {
     assert.match(explicitShort.text, /## \[TIMEOUT \d+ms\] probe/);
     assert.doesNotMatch(explicitShort.text, /Tip: command hit/);
   });
+
+  it("does not spill in compact mode when all commands pass with >300-char single-line stdout well under 8.8 KB (fb-18d62a)", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fb18d62a-"));
+    const cacheDir = path.join(tmpDir, "cache");
+    const subDir = path.join(tmpDir, "sub");
+    await fs.mkdir(subDir, { recursive: true });
+    const prevCacheDir = process.env.AGY_FAST_CACHE_DIR;
+    const prevSpill = process.env.AGY_FAST_SPILL;
+    const prevGeminiHome = process.env.GEMINI_HOME;
+    process.env.AGY_FAST_CACHE_DIR = cacheDir;
+    delete process.env.AGY_FAST_SPILL;
+    delete process.env.GEMINI_HOME;
+    try {
+      const payload809 = `PASS_LINE_${"x".repeat(799)}`;
+      assert.equal(Buffer.byteLength(payload809, "utf8"), 809);
+      const scriptPath = path.join(subDir, "long-pass.mjs");
+      await fs.writeFile(
+        scriptPath,
+        `process.stdout.write(${JSON.stringify(payload809)});\n`,
+        "utf8",
+      );
+      const res = await runChecks({
+        outputMode: "compact",
+        cwd: tmpDir,
+        commands: [
+          {
+            name: "single-long-pass",
+            cwd: "sub",
+            command: `${nodeBin} ${JSON.stringify(scriptPath)}`,
+          },
+          {
+            name: "second-pass-same-cwd",
+            cwd: "sub",
+            command: `${nodeBin} -e "console.log('ok')"`,
+          },
+        ],
+      });
+      assert.equal(res.isError, false);
+      assert.match(res.text, /\[PASS \d+ms\] single-long-pass/);
+      assert.match(res.text, /\[PASS \d+ms\] second-pass-same-cwd/);
+      assert.doesNotMatch(res.text, /Full output saved:/);
+      assert.ok(Buffer.byteLength(res.text, "utf8") < 1024);
+      const spillExists = await fs
+        .stat(path.join(cacheDir, "spills"))
+        .then(() => true)
+        .catch(() => false);
+      assert.equal(spillExists, false, "Expected no spill directory or file to be created");
+    } finally {
+      if (prevCacheDir === undefined) delete process.env.AGY_FAST_CACHE_DIR;
+      else process.env.AGY_FAST_CACHE_DIR = prevCacheDir;
+      if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
+      else process.env.AGY_FAST_SPILL = prevSpill;
+      if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
+      else process.env.GEMINI_HOME = prevGeminiHome;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("caps echoed multiline/long command headers so inline scripts never starve stdout (fb-402ba6)", async () => {
+    const longCommentLines = Array.from({ length: 85 }, (_, i) => `/* padding line ${i}: ${"x".repeat(25)} */`).join("\n");
+    const longInlineCmd = `${nodeBin} -e '${longCommentLines}\nconsole.log("UNIQUE_STDOUT_HEAD");\nfor (let i = 0; i < 40; i++) console.log("LINE_" + String(i).padStart(2, "0") + "_" + "y".repeat(35));\nconsole.log("UNIQUE_STDOUT_TAIL");'`;
+    assert.ok(longInlineCmd.length > 2400);
+
+    const fullRes = await runChecks({
+      outputMode: "full",
+      maxChars: 3200,
+      commands: [{ name: "inline-full", command: longInlineCmd }],
+    });
+    assert.equal(fullRes.isError, false);
+    assert.ok(fullRes.text.length <= 3200);
+    assert.match(fullRes.text, /UNIQUE_STDOUT_HEAD/);
+    assert.match(fullRes.text, /UNIQUE_STDOUT_TAIL/);
+    assert.doesNotMatch(fullRes.text, /\[truncated: folded/);
+    const cmdLine = fullRes.text.split("\n").find((l) => l.startsWith("$ ")) ?? "";
+    assert.ok(cmdLine.length > 10 && cmdLine.length <= 210, `Expected capped $ command line <= 210 chars, got ${cmdLine.length}`);
+
+    const failInlineCmd = `${nodeBin} -e '${longCommentLines}\nconsole.error("Error: INLINE_FAIL_CAUSE"); process.exit(1);'`;
+    const compactFailRes = await runChecks({
+      outputMode: "compact",
+      maxChars: 1200,
+      commands: [{ name: "inline-fail", command: failInlineCmd }],
+    });
+    assert.equal(compactFailRes.isError, false);
+    assert.match(compactFailRes.text, /INLINE_FAIL_CAUSE/);
+    const failCmdLine = compactFailRes.text.split("\n").find((l) => l.startsWith("$ ")) ?? "";
+    assert.ok(failCmdLine.length > 10 && failCmdLine.length <= 210);
+  });
 });

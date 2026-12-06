@@ -3714,6 +3714,43 @@ describe("apply_edits", () => {
     assert.match(boundedRes.text, /L6: before L5: function fn_2\(\) \{ \| after L7: return 2;/);
     assert.match(boundedRes.text, /L14: before L13: function fn_4\(\) \{ \| after L15: return 4;/);
     assert.doesNotMatch(boundedRes.text, /function fn_1\(\)/);
+
+    // 5. Tied immediate before/after lines surface an enclosing distinct line + [startLine, endLine] bounds
+    const tiedFile = path.join(disambigDir, "tied.ps1");
+    await fs.writeFile(
+      tiedFile,
+      [
+        "function Enable-TelemetryBlock {",
+        "  try {",
+        "    Invoke-Step",
+        "  } catch {}",
+        "}",
+        "function Disable-TelemetryBlock {",
+        "  try {",
+        "    Invoke-Step",
+        "  } catch {}",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const tiedRes = await runApplyEdits({
+      cwd: disambigDir,
+      edits: [
+        {
+          path: "tied.ps1",
+          hunks: [{ target: "    Invoke-Step", replacement: "    Invoke-Next" }],
+        },
+      ],
+    });
+    assert.equal(tiedRes.isError, true);
+    assert.match(
+      tiedRes.text,
+      /L3: before L2: try \{ \| after L4: \} catch \{\} \| near L1: function Enable-TelemetryBlock \{ \[startLine=3, endLine=3\]/,
+    );
+    assert.match(
+      tiedRes.text,
+      /L8: before L7: try \{ \| after L9: \} catch \{\} \| near L6: function Disable-TelemetryBlock \{ \[startLine=8, endLine=8\]/,
+    );
   });
 
   it("highlights first differing line in multi-line closest matches, flags trailing-whitespace details, locates out-of-range closest matches, and detects EOF newline mismatches", async () => {
@@ -3965,5 +4002,304 @@ describe("apply_edits", () => {
       extraNlRes.text,
       /Target has an extra trailing newline \('\\n'\) at EOF \(L2\); omit the extra trailing '\\n'\./,
     );
+  });
+
+  it("skips delimiter-only lines in ambiguous tie-breaker lookback", async () => {
+    const delimDir = path.join(tmpDir, "delim-tie-break");
+    await fs.mkdir(delimDir, { recursive: true });
+
+    // 1. Delimiter-only lines (}, }, ]); ); {) between function header and tied block are skipped
+    const skipFile = path.join(delimDir, "skip-delimiters.ts");
+    await fs.writeFile(
+      skipFile,
+      [
+        "function alphaSetup() {",
+        "  setupItems([",
+        "    { id: 1 }",
+        "  ]);",
+        "}",
+        "const configA = {",
+        "  nested: {",
+        "    a: 1,",
+        "  },",
+        "};",
+        "{",
+        "  if (ready) {",
+        "    runSharedStep();",
+        "  }",
+        "}",
+        "function betaSetup() {",
+        "  setupItems([",
+        "    { id: 2 }",
+        "  ]);",
+        "}",
+        "const configB = {",
+        "  nested: {",
+        "    b: 2,",
+        "  },",
+        "};",
+        "{",
+        "  if (ready) {",
+        "    runSharedStep();",
+        "  }",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const skipRes = await runApplyEdits({
+      cwd: delimDir,
+      edits: [
+        {
+          path: "skip-delimiters.ts",
+          hunks: [{ target: "    runSharedStep();", replacement: "    runNextStep();" }],
+        },
+      ],
+    });
+    assert.equal(skipRes.isError, true);
+    assert.match(skipRes.text, /near L8: a: 1,/);
+    assert.match(skipRes.text, /near L23: b: 2,/);
+    assert.doesNotMatch(skipRes.text, /near L\d+: [}\]\[();,]+(?:\s|$)/);
+
+    // 2. When only delimiter-only lines exist in the lookback window, omit 'near' entirely
+    const onlyDelimsFile = path.join(delimDir, "only-delims.ts");
+    const delimBlock = [
+      "{",
+      "  [",
+      "    (",
+      "      {",
+      "      },",
+      "    );",
+      "  ];",
+      "}",
+      "{",
+      "  [",
+      "    (",
+      "      {",
+      "      },",
+      "    );",
+      "  ];",
+      "}",
+    ];
+    await fs.writeFile(
+      onlyDelimsFile,
+      [
+        ...delimBlock,
+        "if (flag) {",
+        "  doWork();",
+        "}",
+        ...delimBlock,
+        "if (flag) {",
+        "  doWork();",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const onlyDelimsRes = await runApplyEdits({
+      cwd: delimDir,
+      edits: [
+        {
+          path: "only-delims.ts",
+          hunks: [{ target: "  doWork();", replacement: "  doOther();" }],
+        },
+      ],
+    });
+    assert.equal(onlyDelimsRes.isError, true);
+    assert.doesNotMatch(onlyDelimsRes.text, /near L\d+:/);
+  });
+
+  it("respects bestEffort: true during pre-Phase-1 validation and includes diffText in partial results", async () => {
+    const beDir = path.join(tmpDir, "best-effort-pre-phase1");
+    await fs.mkdir(beDir, { recursive: true });
+
+    const validA = path.join(beDir, "valid-a.ts");
+    const validB = path.join(beDir, "valid-b.ts");
+    const aliasErrFile = path.join(beDir, "alias-err.ts");
+    const mixFile = path.join(beDir, "mix.ts");
+    await fs.writeFile(validA, "export const a = 1;\n", "utf8");
+    await fs.writeFile(validB, "export const b = 1;\n", "utf8");
+    await fs.writeFile(aliasErrFile, "export const c = 1;\n", "utf8");
+    await fs.writeFile(mixFile, "export const m = 1;\n", "utf8");
+
+    // 1. Partial dry-run with pre-Phase-1 errors + diff: true validates valid files and emits diffs
+    const dryPartial = await runApplyEdits({
+      cwd: beDir,
+      bestEffort: true,
+      dryRun: true,
+      diff: true,
+      edits: [
+        { path: "valid-a.ts", hunks: [{ target: "a = 1;", replacement: "a = 2;" }] },
+        { path: "empty-hunks.ts", hunks: [] },
+        { path: "both-modes.ts", create: "x\n", hunks: [{ target: "x", replacement: "y" }] },
+      ],
+    });
+    assert.equal(dryPartial.isError, true);
+    assert.match(dryPartial.text, /Partial dry-run \(1\/3 file\(s\) valid; 2 file\(s\) failed\):/);
+    assert.match(dryPartial.text, /empty-hunks\.ts: must specify either non-empty 'hunks' or 'create'/);
+    assert.match(dryPartial.text, /both-modes\.ts: cannot specify both 'create' and 'hunks'/);
+    assert.match(dryPartial.text, /--- a\/valid-a\.ts\n\+\+\+ b\/valid-a\.ts/);
+    assert.match(dryPartial.text, /\+export const a = 2;/);
+    assert.equal(await fs.readFile(validA, "utf8"), "export const a = 1;\n");
+
+    // 2. Real partial apply with pre-Phase-1 errors (empty path, alias conflict, duplicate create mix) + diff: true
+    const realPartial = await runApplyEdits({
+      cwd: beDir,
+      bestEffort: true,
+      diff: true,
+      edits: [
+        { path: "valid-a.ts", hunks: [{ target: "a = 1;", replacement: "a = 10;" }] },
+        { path: "valid-b.ts", hunks: [{ target: "b = 1;", replacement: "b = 20;" }] },
+        { path: "", hunks: [{ target: "x", replacement: "y" }] },
+        {
+          path: "alias-err.ts",
+          hunks: [{ target: "c = 1;", oldText: "c = 2;", replacement: "c = 3;" } as unknown as never],
+        },
+        { path: "mix.ts", create: "overwrite\n", overwrite: true },
+        { path: "mix.ts", hunks: [{ target: "m = 1;", replacement: "m = 2;" }] },
+      ],
+    });
+    assert.equal(realPartial.isError, true);
+    assert.match(realPartial.text, /Partial edit applied \(2\/5 file\(s\) written; 3 file\(s\) failed/);
+    assert.match(realPartial.text, /edits\[2\]: 'path' must be a non-empty string/);
+    assert.match(realPartial.text, /alias-err\.ts hunk #1: conflicting 'target' and alias 'oldText'/);
+    assert.match(realPartial.text, /mix\.ts: duplicate entries cannot mix 'create' with other edits/);
+    assert.match(realPartial.text, /--- a\/valid-a\.ts\n\+\+\+ b\/valid-a\.ts/);
+    assert.match(realPartial.text, /--- a\/valid-b\.ts\n\+\+\+ b\/valid-b\.ts/);
+    assert.equal(await fs.readFile(validA, "utf8"), "export const a = 10;\n");
+    assert.equal(await fs.readFile(validB, "utf8"), "export const b = 20;\n");
+    assert.equal(await fs.readFile(aliasErrFile, "utf8"), "export const c = 1;\n");
+    assert.equal(await fs.readFile(mixFile, "utf8"), "export const m = 1;\n");
+
+    // 3. When zero valid items remain in pre-Phase-1 validation under bestEffort: true, abort early
+    const zeroValid = await runApplyEdits({
+      cwd: beDir,
+      bestEffort: true,
+      edits: [
+        { path: "", hunks: [{ target: "x", replacement: "y" }] },
+        { path: "valid-a.ts", hunks: [] },
+      ],
+    });
+    assert.equal(zeroValid.isError, true);
+    assert.match(zeroValid.text, /Validation failed \(0 files modified\):/);
+    assert.equal(await fs.readFile(validA, "utf8"), "export const a = 10;\n");
+
+    // 4. When valid item fails in Phase 1 alongside pre-Phase-1 error, abort with both errors
+    const allFailed = await runApplyEdits({
+      cwd: beDir,
+      bestEffort: true,
+      edits: [
+        { path: "valid-a.ts", hunks: [{ target: "missing_target", replacement: "x" }] },
+        { path: "valid-b.ts", hunks: [] },
+      ],
+    });
+    assert.equal(allFailed.isError, true);
+    assert.match(allFailed.text, /Edit aborted \(0 files modified\):/);
+    assert.match(allFailed.text, /valid-b\.ts: must specify either non-empty 'hunks' or 'create'/);
+    assert.match(allFailed.text, /valid-a\.ts hunk #1: target text not found/);
+  });
+
+  it("treats byte-identical create + overwrite: true as a no-op without writing disk", async () => {
+    const noopCreateDir = path.join(tmpDir, "noop-create-overwrite");
+    await fs.mkdir(noopCreateDir, { recursive: true });
+
+    const plainPath = path.join(noopCreateDir, "plain.txt");
+    await fs.writeFile(plainPath, "line 1\nline 2\n", "utf8");
+    const pastTime = new Date(Date.now() - 10_000);
+    await fs.utimes(plainPath, pastTime, pastTime);
+    const plainBefore = await fs.stat(plainPath);
+
+    const samePlainRes = await runApplyEdits({
+      cwd: noopCreateDir,
+      diff: true,
+      edits: [{ path: "plain.txt", create: "line 1\nline 2\n", overwrite: true }],
+    });
+    assert.equal(samePlainRes.isError, false);
+    assert.match(samePlainRes.text, /Applied edits to 0 file\(s\) \(1 unchanged\):/);
+    assert.match(samePlainRes.text, /- plain\.txt: unchanged \(no-op: replacement identical to target\)/);
+    assert.doesNotMatch(samePlainRes.text, /--- a\/plain\.txt/);
+    const plainAfter = await fs.stat(plainPath);
+    assert.equal(plainAfter.mtimeMs, plainBefore.mtimeMs);
+
+    // UTF-8 BOM file overwritten without explicit BOM matches byte-for-byte after BOM preservation
+    const bomPath = path.join(noopCreateDir, "with-bom.txt");
+    await fs.writeFile(bomPath, Buffer.from("\uFEFFbom content\n", "utf8"));
+    await fs.utimes(bomPath, pastTime, pastTime);
+    const bomBefore = await fs.stat(bomPath);
+
+    const sameBomRes = await runApplyEdits({
+      cwd: noopCreateDir,
+      diff: true,
+      edits: [{ path: "with-bom.txt", create: "bom content\n", overwrite: true }],
+    });
+    assert.equal(sameBomRes.isError, false);
+    assert.match(sameBomRes.text, /Applied edits to 0 file\(s\) \(1 unchanged\):/);
+    assert.equal((await fs.stat(bomPath)).mtimeMs, bomBefore.mtimeMs);
+
+    // Non-identical create + overwrite: true still writes and emits diff
+    const changedRes = await runApplyEdits({
+      cwd: noopCreateDir,
+      diff: true,
+      edits: [{ path: "plain.txt", create: "line 1\nline 2 updated\n", overwrite: true }],
+    });
+    assert.equal(changedRes.isError, false);
+    assert.match(changedRes.text, /Applied edits to 1 file\(s\):/);
+    assert.match(changedRes.text, /--- a\/plain\.txt\n\+\+\+ b\/plain\.txt/);
+    assert.equal(await fs.readFile(plainPath, "utf8"), "line 1\nline 2 updated\n");
+  });
+
+  it("uses located bounds from EOF and whitespace hints to render snippets without full-file scans", async () => {
+    const hintDir = path.join(tmpDir, "located-mismatch-hints");
+    await fs.mkdir(hintDir, { recursive: true });
+
+    // >50,000-line file without trailing newline: full-file findClosestRegionMatch would bail at MAX_WS_SCAN_LINES,
+    // but detectEofNewlineHint supplies exact { startLine, endLine } bounds so snippet is rendered rapidly.
+    const hugeNoNlPath = path.join(hintDir, "huge-no-eof-nl.ts");
+    const lines = Array.from({ length: 55_000 }, (_, i) => `const row_${i + 1} = ${i + 1};`);
+    lines.push("const finalSentinelValue = 999;");
+    await fs.writeFile(hugeNoNlPath, lines.join("\n"), "utf8");
+
+    const t0 = performance.now();
+    const unRangedEof = await runApplyEdits({
+      cwd: hintDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "huge-no-eof-nl.ts",
+          hunks: [{ target: "const finalSentinelValue = 999;\n", replacement: "const finalSentinelValue = 1000;" }],
+        },
+      ],
+    });
+    const elapsedMs = performance.now() - t0;
+    assert.equal(unRangedEof.isError, true);
+    assert.match(
+      unRangedEof.text,
+      /File has no trailing newline at EOF \(L55001 matches without trailing '\\n'\); omit the trailing '\\n' from target\./,
+    );
+    assert.match(unRangedEof.text, /Closest match near line 55001 \(lines 54999-55001\):/);
+    assert.ok(elapsedMs < 1000, `Expected bounded EOF hint lookup to be fast, took ${elapsedMs.toFixed(1)}ms`);
+
+    // Ranged EOF mismatch outside [startLine, endLine] also locates EOF snippet cleanly
+    const rangedEof = await runApplyEdits({
+      cwd: hintDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "huge-no-eof-nl.ts",
+          hunks: [
+            {
+              startLine: 1,
+              endLine: 5,
+              target: "const finalSentinelValue = 999;\n",
+              replacement: "const finalSentinelValue = 1000;",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(rangedEof.isError, true);
+    assert.match(
+      rangedEof.text,
+      /Exact match without trailing '\\n' found outside range at L55001 \(file has no trailing newline at EOF\)\./,
+    );
+    assert.match(rangedEof.text, /Closest match outside range near line 55001 \(lines 54999-55001\):/);
   });
 });

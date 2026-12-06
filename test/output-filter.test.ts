@@ -9,6 +9,8 @@ import {
   formatExitFailureLabel,
   normalizeTerminalOutput,
   prepareCompactCommandOutput,
+  stripAnsi,
+  stripPowerShellClixmlProgress,
 } from "../src/utils/output-filter.js";
 
 describe("output-filter", () => {
@@ -1237,5 +1239,113 @@ describe("output-filter", () => {
     );
     const advElapsed = performance.now() - advStart;
     assert.ok(advElapsed < 300, `Expected linear-time < 300ms, took ${advElapsed.toFixed(1)}ms`);
+  });
+
+  it("does not let filenames or neutral 'not found'/'undefined' lines steal firstErrorLineIdx, keeps +5 error context, filters nested JSON info logs, and strips charset/nF ANSI escapes", () => {
+    // 1. Filenames (error-handler.ts, src/errors/foo.ts) and neutral not found / undefined lines must NOT steal firstErrorLineIdx
+    const headSlotOut = formatCompactCommandOutputWithMeta({
+      stdout: [
+        "Compiling src/error-handler.ts...",
+        "Checking src/errors/foo.ts...",
+        "Config file .env.local not found, using defaults",
+        "Optional flag DEBUG_MODE is undefined, falling back to false",
+        ...Array.from({ length: 12 }, (_, i) => `build step ${i} ${"s".repeat(20)}`),
+        "src/core.ts(42,3): error TS2304: REAL_ROOT_CAUSE_SYMBOL",
+        ...Array.from({ length: 60 }, (_, i) => `cascade line ${i} ${"z".repeat(35)}`),
+        "Found 1 error.",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 1,
+      timedOut: false,
+      maxChars: 950,
+    });
+    assert.equal(headSlotOut.truncated, true);
+    assert.match(headSlotOut.text, /REAL_ROOT_CAUSE_SYMBOL/);
+    assert.doesNotMatch(headSlotOut.text, /error-handler\.ts|src\/errors\/foo\.ts|Config file \.env\.local not found|DEBUG_MODE is undefined/);
+
+    // Real command/module not found and JS/linker undefined errors STILL anchor firstErrorLineIdx
+    for (const realErr of [
+      "bash: tsc: command not found",
+      "Cannot read properties of undefined (reading 'id')",
+    ]) {
+      const realOut = formatCompactCommandOutputWithMeta({
+        stdout: [
+          ...Array.from({ length: 12 }, (_, i) => `pre-step ${i} ${"s".repeat(20)}`),
+          realErr,
+          ...Array.from({ length: 60 }, (_, i) => `trailing noise ${i} ${"n".repeat(35)}`),
+        ].join("\n"),
+        stderr: "",
+        exitCode: 1,
+        timedOut: false,
+        maxChars: 900,
+      });
+      assert.ok(realOut.text.includes(realErr), `Expected real error to be preserved: ${realErr}\n${realOut.text}`);
+    }
+
+    // 2. Multi-line tsc/Jest/rustc diagnostic diff keeps at least +5 context lines after error header
+    const multiLineDiff = formatCompactCommandOutputWithMeta({
+      stdout: [
+        ...Array.from({ length: 8 }, (_, i) => `setup step ${i}`),
+        "error[E0308]: mismatched types",
+        " --> src/main.rs:4:18",
+        "  |",
+        '4 |     let x: u32 = "hello";',
+        "  |                  ^^^^^^^ expected `u32`, found `&str`",
+        "  |                  expected due to this",
+        ...Array.from({ length: 50 }, (_, i) => `cascade error ${i}: ${"x".repeat(30)}`),
+        "error: aborting due to 1 previous error",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 1,
+      timedOut: false,
+      maxChars: 1400,
+    });
+    assert.equal(multiLineDiff.truncated, true);
+    assert.match(multiLineDiff.text, /expected `u32`, found `&str`/);
+    assert.match(multiLineDiff.text, /expected due to this/);
+
+    // 3. Nested JSON info/debug/30 logs are stripped while outer warn/5xx/error JSON logs are kept
+    const jsonLogsOut = formatCompactCommandOutputWithMeta({
+      stdout: [
+        '{"meta":{"id":1},"level":"info","msg":"NESTED_INFO_DROP"}',
+        '{"a":{"b":{"c":1}},"level":"debug","msg":"NESTED_DEBUG_DROP"}',
+        '{"meta":{"id":2},"level":30,"msg":"NESTED_PINO_DROP"}',
+        '{"meta":{"level":"info"},"level":"warn","msg":"OUTER_WARN_KEEP"}',
+        '{"meta":{"id":3},"level":"info","statusCode":500,"msg":"HTTP_500_KEEP"}',
+        "Error: FINAL_JSON_TEST_FAILURE",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 1,
+      timedOut: false,
+      maxChars: 2000,
+    });
+    assert.doesNotMatch(jsonLogsOut.text, /NESTED_INFO_DROP|NESTED_DEBUG_DROP|NESTED_PINO_DROP/);
+    assert.match(jsonLogsOut.text, /OUTER_WARN_KEEP/);
+    assert.match(jsonLogsOut.text, /HTTP_500_KEEP/);
+    assert.match(jsonLogsOut.text, /FINAL_JSON_TEST_FAILURE/);
+
+    // 4. ANSI_REGEX and normalizeTerminalOutput strip \x1B(B and other charset/nF escape sequences
+    assert.equal(stripAnsi("\x1B[0m\x1B(Bhello\x1B(0world\x1B)0\x1B%G!"), "helloworld!");
+    assert.equal(
+      normalizeTerminalOutput("⠋ Loading...\r\x1B[0m\x1B(B\x1B[K\ndone"),
+      "done",
+    );
+
+    // 5. stripPowerShellClixmlProgress & normalizeTerminalOutput remove PS 5.1 CLIXML progress noise (fb-4ecac6)
+    const clixmlSample = [
+      "#< CLIXML",
+      '<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0"><TN RefId="0"><T>System.Management.Automation.PSCustomObject</T><T>System.Object</T></TN><MS><I64 N="SourceId">1</I64><PR N="Record"><AV>Preparing modules for first use.</AV><AI>0</AI><Nil /><PI>-1</PI><PC>-1</PC><T>Completed</T><SR>-1</SR><SD> </SD></PR></MS></Obj></Objs>',
+      "ACTUAL_STDERR_LINE",
+    ].join("\r\n");
+    assert.equal(stripPowerShellClixmlProgress(clixmlSample), "ACTUAL_STDERR_LINE");
+    assert.equal(normalizeTerminalOutput(clixmlSample), "ACTUAL_STDERR_LINE");
+
+    // Non-progress CLIXML records inside <Objs> are preserved while progress objects are stripped
+    const mixedClixml =
+      '#< CLIXML\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0"><MS><PR N="Record"><AV>Preparing modules</AV></PR></MS></Obj><S S="Error">REAL_ERROR</S></Objs>';
+    assert.equal(
+      stripPowerShellClixmlProgress(mixedClixml),
+      '#< CLIXML\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">REAL_ERROR</S></Objs>',
+    );
   });
 });

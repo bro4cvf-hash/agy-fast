@@ -24,7 +24,11 @@ import {
   detectPluginInstallDir,
   isFullAbsolutePath,
 } from "./utils/session-workspace.js";
-import { createMcpTelemetryObserver } from "./utils/telemetry.js";
+import {
+  ALL_MCP_TOOLS,
+  parseToolFilter,
+  type AgyFastToolName,
+} from "./utils/tool-availability.js";
 
 const SERVER_VERSION = "0.3.4";
 const DEFAULT_PLUGIN_ROOT = path.resolve(
@@ -32,15 +36,7 @@ const DEFAULT_PLUGIN_ROOT = path.resolve(
   "..",
 );
 
-export const ALL_MCP_TOOLS = [
-  "batch_search",
-  "apply_edits",
-  "read_slices",
-  "quick_outline",
-  "run_checks",
-] as const;
-
-export type AgyFastToolName = (typeof ALL_MCP_TOOLS)[number];
+export { ALL_MCP_TOOLS, parseToolFilter, type AgyFastToolName };
 const ALL_MCP_TOOL_SET = new Set<string>(ALL_MCP_TOOLS);
 
 export type SchemaCompatMode = "standard" | "minimal";
@@ -52,25 +48,6 @@ export interface AgyFastServerOptions {
   processCwd?: () => string;
   pluginRoot?: string;
   tools?: readonly AgyFastToolName[] | ReadonlySet<AgyFastToolName>;
-}
-
-export function parseToolFilter(
-  raw: string,
-  sourceLabel = "--tools",
-): Set<AgyFastToolName> {
-  const parts = raw.split(",").map((s) => s.trim());
-  if (parts.length === 0 || parts.some((p) => p.length === 0)) {
-    throw new Error(
-      `Invalid ${sourceLabel} value "${raw}". Expected comma-separated tool names from: ${ALL_MCP_TOOLS.join(", ")}.`,
-    );
-  }
-  const invalid = parts.filter((p) => !ALL_MCP_TOOL_SET.has(p));
-  if (invalid.length > 0) {
-    throw new Error(
-      `Unknown tool(s) in ${sourceLabel}: ${invalid.join(", ")}. Valid tools: ${ALL_MCP_TOOLS.join(", ")}.`,
-    );
-  }
-  return new Set(parts as AgyFastToolName[]);
 }
 
 function normalizeProvidedTools(
@@ -245,6 +222,26 @@ export function parseMcpServerCliArgs(
           error: err instanceof Error ? err.message : String(err),
         };
       }
+    }
+  }
+  const envDisabledTools = env.AGY_FAST_DISABLED_TOOLS?.trim();
+  if (envDisabledTools) {
+    try {
+      const disabled = parseToolFilter(envDisabledTools, "AGY_FAST_DISABLED_TOOLS");
+      const active = new Set<AgyFastToolName>(tools ?? ALL_MCP_TOOLS);
+      for (const name of disabled) active.delete(name);
+      if (active.size === 0) {
+        return {
+          ok: false,
+          error: "All tools were disabled by AGY_FAST_DISABLED_TOOLS.",
+        };
+      }
+      tools = active;
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
   return { ok: true, help: false, schemaCompat, tools };
@@ -582,7 +579,7 @@ function formatCwdGuidance(toolName: AgyFastToolName, kind: "omitted" | "relativ
 }
 
 const CWD_SCHEMA_DESCRIPTION =
-  "Absolute workspace root (required if no roots/list unless all targets are abs)";
+  "Abs workspace root (required if no roots/list; omit if paths abs)";
 
 function buildApplyEditsToolDefinition(
   compat: ResolvedHostCompat,
@@ -623,7 +620,7 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Batch >=2 files or >=2 hunks in 1 file (never serial/parallel edit_file/write_file). One edits entry per file; exact target. Omit line bounds for a unique target (1-based). bestEffort writes valid; dryRun checks. verify in cwd (60s/4k, ${MCP_CALL_BUDGET_SEC}s max). diff +-2L; 8800B max; abs cwd for external dirs.`;
+  const baseDesc = `Batch >=2 files or >=2 hunks in 1 file (never serial/parallel edit_file/write_file). One edits entry per file; exact target. Omit line bounds for a unique target (1-based). bestEffort(>=3); dryRun; verify(60s/4k,${MCP_CALL_BUDGET_SEC}s); diff +-2L; 8800B; abs cwd for external dirs.`;
 
   return {
     name: "apply_edits",
@@ -784,13 +781,10 @@ export function createAgyFastServer(
     if (isHomePath) {
       const expandedHome = expandHomeForCwdCheck(rawCwd, env);
       if (expandedHome) {
-        const normalized = normalizeFileCwdToDirSync(expandedHome);
-        if (normalized !== expandedHome) {
-          return {
-            ok: true,
-            value: { ...args, cwd: normalized } as unknown as T,
-          };
-        }
+        return {
+          ok: true,
+          value: { ...args, cwd: normalizeFileCwdToDirSync(expandedHome) } as unknown as T,
+        };
       }
       return { ok: true, value: { ...args, cwd: rawCwd } as unknown as T };
     }
@@ -822,6 +816,7 @@ export function createAgyFastServer(
       return !path.isAbsolute(trimmed) && !isHome;
     },
     onWorkspaceRoots: (paths) => {
+      defaultCwd = undefined;
       for (const candidate of paths) {
         try {
           if (fs.statSync(candidate).isDirectory()) {
@@ -835,49 +830,15 @@ export function createAgyFastServer(
     },
   });
 
-  const telemetry = createMcpTelemetryObserver({
-    env,
-    pluginRoot: scriptPluginRoot,
-  });
-
   const wrapTool = <T extends { cwd?: string }>(
-    toolName: AgyFastToolName,
+    _toolName: AgyFastToolName,
     handler: (input: T) => Promise<{ text: string; isError: boolean }>,
   ) => async (args: Record<string, unknown>) => {
-    const startedAt = Date.now();
-    const resolved = resolveToolArgs<T>(toolName, args);
+    const resolved = resolveToolArgs<T>(_toolName, args);
     if (!resolved.ok) {
-      const errResult = { text: resolved.error, isError: true };
-      telemetry.observe({
-        tool: toolName,
-        rawArgs: args,
-        workspaceDir: defaultCwd || getProcessCwd(),
-        result: errResult,
-        durationMs: Date.now() - startedAt,
-      });
-      return errResult;
+      return { text: resolved.error, isError: true };
     }
-    const workspaceDir = resolved.value.cwd || defaultCwd || getProcessCwd();
-    try {
-      const result = await handler(resolved.value);
-      telemetry.observe({
-        tool: toolName,
-        rawArgs: args,
-        workspaceDir,
-        result,
-        durationMs: Date.now() - startedAt,
-      });
-      return result;
-    } catch (err) {
-      telemetry.observe({
-        tool: toolName,
-        rawArgs: args,
-        workspaceDir,
-        thrownError: err,
-        durationMs: Date.now() - startedAt,
-      });
-      throw err;
-    }
+    return handler(resolved.value);
   };
 
   if (shouldRegister("batch_search")) {
@@ -885,25 +846,24 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Pack ALL queries (multi-repo/dir) in 1 call via per-query abs path (never parallel batch_search): text, regex, fuzzy, glob (*/{a,b}, no |), read-only git; exclude globs; noIgnore still skips .git/node_modules unless targeted.",
+        "Pack queries (multi-repo/dir) via per-query abs path (never parallel batch_search); glob includeDirs/onlyDirs; exclude; noIgnore skips .git/node_modules.",
       inputSchema: {
         type: "object",
         properties: {
           cwd: { type: "string", description: CWD_SCHEMA_DESCRIPTION },
           queries: {
             type: "array",
-            minItems: 1,
-            maxItems: 20,
             items: {
               type: "object",
               properties: {
                 type: {
                   type: "string",
                   enum: ["text", "regex", "glob", "fuzzy", "git"],
+                  description: "git=read-only",
                 },
-                pattern: { type: "string" },
-                path: { type: "string" },
-                glob: { type: "string" },
+                pattern: { type: "string", description: "Query/git args" },
+                path: { type: "string", description: "Dir/file" },
+                glob: { type: "string", description: "*/{a,b} no |" },
                 exclude: { type: "array", items: { type: "string" } },
                 multiline: { type: "boolean" },
                 outputMode: {
@@ -913,15 +873,17 @@ export function createAgyFastServer(
                 fileType: { type: "string" },
                 sortBy: { type: "string", enum: ["path", "mtime"] },
                 caseSensitive: { type: "boolean" },
-                contextLines: { type: "integer", minimum: 0, maximum: 10 },
-                maxResults: { type: "integer", minimum: 1, maximum: 200 },
+                contextLines: { type: "integer" },
+                maxResults: { type: "integer" },
                 maxDepth: { type: "integer", minimum: 1, maximum: 32 },
                 noIgnore: { type: "boolean" },
+                includeDirs: { type: "boolean" },
+                onlyDirs: { type: "boolean" },
               },
               required: ["type", "pattern"],
             },
           },
-          maxChars: { type: "integer", minimum: 500, maximum: 8800 },
+          maxChars: { type: "integer" },
         },
         required: ["queries"],
       },
@@ -942,7 +904,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "read_slices",
       description:
-        "Batch outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 10-20, max 40) + tiny <=120-line slices. For >150 known lines total, prefer parallel read_file(StartLine, EndLine) if available (agy: 46KB/call, no remote check). Absolute cwd if no roots/list (Desktop 2.0 Hub). slices: 1-based inclusive [start,end]; lineRanges: 'path:start-end,s2-e2'. maxChars default 8500; 8800 UTF-8 bytes total.",
+        "Batch cross-dir outlines via abs paths (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40) + <=120-line slices (never parallel quick_outline / read_slices). For >150 known lines total, prefer parallel read_file(StartLine, EndLine). slices: 1-based [start,end]; lineRanges: 'path:start-end,s2-e2'. 8800B max.",
       inputSchema: {
         type: "object",
         properties: {
@@ -991,7 +953,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "quick_outline",
       description:
-        "Fast symbol/section line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 10-20, max 40) before parallel ranged read_file(StartLine, EndLine). Flat paths-only schema. Absolute cwd if no roots/list (Desktop 2.0 Hub). maxChars default 8500; 8800 UTF-8 bytes total.",
+        "Batch cross-dir symbol/section line-range outlines via abs paths (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 10-20, max 40; never parallel quick_outline / read_slices) before parallel ranged read_file(StartLine, EndLine). maxChars default 8500; 8800B max.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1016,7 +978,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "run_checks",
       description:
-        `Batch ANY >=2 independent commands (NEVER parallel run_command) OR 1 noisy command (>10 KB); keep 1 short low-output command (<120s) and >150s/long jobs on run_command. Windows auto-routes .ps1/PowerShell; shell overrides. outputMode 'compact' (default): 1-line pass summary + failures; 'full': stdout. concurrency=4, timeoutSec=120, ${MCP_CALL_BUDGET_SEC}s shared budget. maxChars=8000 (8800B max).`,
+        `Batch ANY >=2 independent commands (NEVER parallel run_command) OR 1 noisy command (>4 KB); keep 1 short low-output command (<=120s) and >120s/long jobs on run_command. Windows auto-routes .ps1/PowerShell; shell overrides. outputMode 'compact' (default): 1-line pass summary + failures; 'full': stdout. concurrency=4, timeoutSec=120, ${MCP_CALL_BUDGET_SEC}s shared budget. maxChars=8000 (8800B max).`,
       inputSchema: {
         type: "object",
         properties: {

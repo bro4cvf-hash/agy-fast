@@ -186,22 +186,35 @@ function collectExplicitWorkspaceCandidates(payload: SessionWorkspacePayload): s
   return out;
 }
 
-/**
- * Resolves the target workspace directory for `SessionStart`:
- * - Validates explicit `workspacePaths` / `workspaceRoots` entries (expanding `~`,
- *   rejecting relative or non-existent/non-directory entries, and preferring non-home
- *   roots when multiple roots are listed while still allowing a single `[targetDir]`
- *   smoke check from `scripts/install.mjs doctor`).
- * - Rejects `agy-fast`'s own installed plugin directory in `payload.cwd` (while
- *   preserving `<dev-repo>` dogfooding under `install.mjs install --link`).
- * - Prefers valid explicit workspace roots over an unrelated or `$HOME` `cwd`, while
- *   keeping `cwd` when it points to a subpackage inside a non-home workspace root.
- */
-export async function resolveSessionWorkspaceDir(
+export interface SessionWorkspaceResolution {
+  workspaceDir: string;
+  isHomeRoot: boolean;
+}
+
+function normalizeDirKey(dirPath: string): string {
+  const resolved = path.resolve(dirPath);
+  return process.platform === "win32" || process.platform === "darwin"
+    ? resolved.toLowerCase()
+    : resolved;
+}
+
+async function resolveSessionWorkspaceInternal(
   payload: SessionWorkspacePayload,
   scriptPluginRoot: string,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<string> {
+  env: NodeJS.ProcessEnv,
+  includeHomeRoot: boolean,
+): Promise<SessionWorkspaceResolution> {
+  const homeCache = new Map<string, Promise<boolean>>();
+  const checkHome = (dir: string): Promise<boolean> => {
+    const key = normalizeDirKey(dir);
+    let cached = homeCache.get(key);
+    if (!cached) {
+      cached = isHomeOrSystemRoot(dir, undefined, env);
+      homeCache.set(key, cached);
+    }
+    return cached;
+  };
+
   const rawExplicit = collectExplicitWorkspaceCandidates(payload);
   const validExplicitRoots: string[] = [];
   for (const item of rawExplicit) {
@@ -218,7 +231,7 @@ export async function resolveSessionWorkspaceDir(
   let nonHomeExplicitRoots: string[] = [];
   if (validExplicitRoots.length > 0) {
     const homeFlags = await Promise.all(
-      validExplicitRoots.map((root) => isHomeOrSystemRoot(root, undefined, env)),
+      validExplicitRoots.map((root) => checkHome(root)),
     );
     nonHomeExplicitRoots = validExplicitRoots.filter((_, idx) => !homeFlags[idx]);
     if (nonHomeExplicitRoots.length > 0) {
@@ -246,20 +259,73 @@ export async function resolveSessionWorkspaceDir(
       : "";
 
   if (primaryWorkspace && validCwd) {
-    if (await isHomeOrSystemRoot(validCwd, undefined, env)) {
-      return primaryWorkspace;
+    if (await checkHome(validCwd)) {
+      return {
+        workspaceDir: primaryWorkspace,
+        isHomeRoot: primaryIsHomeOrRoot,
+      };
     }
     if (primaryIsHomeOrRoot) {
-      return validCwd;
+      return { workspaceDir: validCwd, isHomeRoot: false };
     }
     const canonCwd = canonicalizeDirSync(validCwd);
     for (const root of nonHomeExplicitRoots) {
       if (isSameOrSubdir(canonCwd, canonicalizeDirSync(root))) {
-        return validCwd;
+        return { workspaceDir: validCwd, isHomeRoot: false };
       }
     }
-    return primaryWorkspace;
+    return {
+      workspaceDir: primaryWorkspace,
+      isHomeRoot: primaryIsHomeOrRoot,
+    };
   }
 
-  return primaryWorkspace || validCwd;
+  if (primaryWorkspace) {
+    return {
+      workspaceDir: primaryWorkspace,
+      isHomeRoot: primaryIsHomeOrRoot,
+    };
+  }
+  if (validCwd) {
+    const isHomeRoot = includeHomeRoot ? await checkHome(validCwd) : false;
+    return { workspaceDir: validCwd, isHomeRoot };
+  }
+  return { workspaceDir: "", isHomeRoot: false };
+}
+
+/**
+ * Resolves the target workspace directory and whether it is `$HOME` / filesystem root
+ * for `SessionStart`, avoiding redundant `isHomeOrSystemRoot` probes across callers.
+ */
+export async function resolveSessionWorkspaceInfo(
+  payload: SessionWorkspacePayload,
+  scriptPluginRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<SessionWorkspaceResolution> {
+  return resolveSessionWorkspaceInternal(payload, scriptPluginRoot, env, true);
+}
+
+/**
+ * Resolves the target workspace directory for `SessionStart`:
+ * - Validates explicit `workspacePaths` / `workspaceRoots` entries (expanding `~`,
+ *   rejecting relative or non-existent/non-directory entries, and preferring non-home
+ *   roots when multiple roots are listed while still allowing a single `[targetDir]`
+ *   smoke check from `scripts/install.mjs doctor`).
+ * - Rejects `agy-fast`'s own installed plugin directory in `payload.cwd` (while
+ *   preserving `<dev-repo>` dogfooding under `install.mjs install --link`).
+ * - Prefers valid explicit workspace roots over an unrelated or `$HOME` `cwd`, while
+ *   keeping `cwd` when it points to a subpackage inside a non-home workspace root.
+ */
+export async function resolveSessionWorkspaceDir(
+  payload: SessionWorkspacePayload,
+  scriptPluginRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const { workspaceDir } = await resolveSessionWorkspaceInternal(
+    payload,
+    scriptPluginRoot,
+    env,
+    false,
+  );
+  return workspaceDir;
 }

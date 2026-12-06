@@ -13,7 +13,6 @@ import {
 } from "./tools/read-slices.js";
 import { runChecks, type RunChecksInput } from "./tools/run-checks.js";
 import { type ShellPreference } from "./utils/exec-utils.js";
-import { runFeedbackCli } from "./utils/feedback-cli.js";
 import { detectUtf16Bom, resolvePath } from "./utils/fs-utils.js";
 
 export type CliCanonicalTool =
@@ -67,11 +66,10 @@ export function formatCliUsage(): string {
     "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
     "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>] [--exclude <g>]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
-    "                          [--context <0..10>] [--max-results <N>] [--max-depth <N>] [-i|--ignore-case] [--multiline] [--no-ignore]",
+    "                          [--context <0..10>] [--max-results <N>] [--max-depth <N>] [-i|--ignore-case] [--multiline] [--no-ignore] [--include-dirs] [--only-dirs]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
     "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>] [--shell auto|powershell|pwsh|cmd] (defaults to --compact)",
     "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] --from-file <edits.json> | --json '<json>' | --stdin",
-    "  feedback | fb           <list|status|add|dismiss|resolve|render> [options] (manage evolution feedback store)",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
@@ -230,6 +228,8 @@ interface SearchQueryModifiers {
   caseSensitive?: boolean;
   multiline?: boolean;
   noIgnore?: boolean;
+  includeDirs?: boolean;
+  onlyDirs?: boolean;
 }
 
 function applySearchModifiers(
@@ -268,6 +268,12 @@ function applySearchModifiers(
       : {}),
     ...(mods.noIgnore !== undefined && q.noIgnore === undefined
       ? { noIgnore: mods.noIgnore }
+      : {}),
+    ...(mods.includeDirs !== undefined && q.includeDirs === undefined
+      ? { includeDirs: mods.includeDirs }
+      : {}),
+    ...(mods.onlyDirs !== undefined && q.onlyDirs === undefined
+      ? { onlyDirs: mods.onlyDirs }
       : {}),
   };
   return result;
@@ -355,7 +361,7 @@ function getMisusedFlagHint(tool: CliCanonicalTool, flag: string): string {
 
 const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   batch_search:
-    "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --exclude --output-mode --sort-by --context -C --max-results --max-depth -i --ignore-case --multiline --no-ignore --max-chars --json --file --from-file --stdin",
+    "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --exclude --output-mode --sort-by --context -C --max-results --max-depth -i --ignore-case --multiline --no-ignore --include-dirs --only-dirs --max-chars --json --file --from-file --stdin",
   quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
   read_slices: "--cwd --outline -o --max-chars --json --file --from-file --stdin",
   apply_edits:
@@ -592,6 +598,14 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
         pendingMods.noIgnore = true;
         continue;
       }
+      if (arg === "--include-dirs") {
+        pendingMods.includeDirs = true;
+        continue;
+      }
+      if (arg === "--only-dirs") {
+        pendingMods.onlyDirs = true;
+        continue;
+      }
     } else if (tool === "read_slices") {
       if (arg === "--outline" || arg === "-o") {
         opts.outlineFiles.push(consumeValue());
@@ -719,14 +733,10 @@ export async function runAgyFastCli(
   }
 
   const rest = argv.slice(1);
-  if (cmdArg.trim().toLowerCase() === "feedback" || cmdArg.trim().toLowerCase() === "fb") {
-    return runFeedbackCli(rest, { stdout, stderr, cwd: defaultCwd });
-  }
-
   const tool = resolveCliToolAlias(cmdArg);
   if (!tool) {
     stderr.write(
-      `Error: unknown --cli command '${cmdArg}'. Expected one of: search, outline, slice, edit, check, feedback (or --help).\n`,
+      `Error: unknown --cli command '${cmdArg}'. Expected one of: search, outline, slice, edit, check (or --help).\n`,
     );
     return 1;
   }

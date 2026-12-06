@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,7 @@ import {
 import {
   execBinaryAsync,
   isRipgrepAvailable,
+  resolveRipgrepPath,
   withNonInteractiveGitEnv,
   type ExecResult,
 } from "../utils/exec-utils.js";
@@ -49,6 +51,8 @@ export interface SearchQuery {
   maxResults?: number;
   maxDepth?: number;
   noIgnore?: boolean;
+  includeDirs?: boolean;
+  onlyDirs?: boolean;
 }
 
 export interface BatchSearchInput {
@@ -74,10 +78,19 @@ export interface BatchSearchRuntimeOptions {
   walkMaxDirs?: number;
 }
 
+interface CachedDirList {
+  filesRelFromRoot: string[];
+  truncated: boolean;
+  timedOut?: boolean;
+  dirsTruncated?: boolean;
+}
+
 interface QueryBudgetContext {
   callDeadline: number;
   walkTimeoutMs: number;
   walkMaxDirs: number;
+  dirListCache: Map<string, Promise<CachedDirList | null>>;
+  dirListKeyCounts: Map<string, number>;
 }
 
 function getRemainingMs(deadline: number): number {
@@ -598,58 +611,6 @@ async function resolveTargetStat(
 }
 
 const RG_NO_IGNORE_NOISE_DIRS = [".git", "node_modules"] as const;
-const RG_DEFAULT_NOISE_DIRS = [
-  "node_modules",
-  ".git",
-  ".hg",
-  ".svn",
-  "dist",
-  "build",
-  "out",
-  "target",
-  "coverage",
-  "__pycache__",
-  ".venv",
-  "venv",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".cache",
-  ".turbo",
-  ".pnpm-store",
-  ".yarn",
-  ".bun",
-  ".wrangler",
-  ".vercel",
-  ".parcel-cache",
-  ".expo",
-  ".astro",
-  ".open-next",
-  ".output",
-  ".vite",
-  ".angular",
-  ".docusaurus",
-  ".serverless",
-  ".sst",
-  ".nyc_output",
-  "storybook-static",
-  "playwright-report",
-  "test-results",
-  "cdk.out",
-  ".gradle",
-  ".idea",
-  "vendor",
-  ".tox",
-  ".pytest_cache",
-  ".mypy_cache",
-  ".ruff_cache",
-  ".terraform",
-] as const;
-
-const WALK_DEFAULT_IGNORE_DIRS = new Set<string>([
-  ...DEFAULT_IGNORE_DIRS,
-  ...RG_DEFAULT_NOISE_DIRS,
-]);
 
 function formatSkipFileSize(bytes: number): string {
   const mib = bytes / (1024 * 1024);
@@ -741,10 +702,12 @@ function compileGlobDirFilter(pattern: string): ((relPosixDir: string) => boolea
     .replace(/^\.\//, "")
     .replace(/\*{3,}/g, "**")
     .replace(/(?:\*\*\/)+/g, "**/");
-  if (!normalized || !normalized.includes("/") || hasSlashInsideGroup(normalized)) {
+  const trailingSlash = normalized.length > 1 && normalized.endsWith("/");
+  const body = trailingSlash ? normalized.slice(0, -1) : normalized;
+  if (!body || (!body.includes("/") && !trailingSlash) || hasSlashInsideGroup(body)) {
     return null;
   }
-  const segments = normalized.split("/");
+  const segments = body.split("/");
   if (segments.some((seg) => seg === "")) {
     return null;
   }
@@ -753,9 +716,6 @@ function compileGlobDirFilter(pattern: string): ((relPosixDir: string) => boolea
     return null;
   }
   const prefixCount = starStarIdx === -1 ? segments.length - 1 : starStarIdx;
-  if (prefixCount <= 0) {
-    return null;
-  }
   const dirRegexes: RegExp[] = [];
   for (let i = 0; i < prefixCount; i++) {
     dirRegexes.push(globToRegExp(segments[i]!));
@@ -837,7 +797,7 @@ function appendRgNoiseAndExcludeArgs(
   positiveGlob: string | null,
   excludeMatcher: ExcludeMatcher,
 ): void {
-  const rgNoiseDirs = noIgnore ? RG_NO_IGNORE_NOISE_DIRS : RG_DEFAULT_NOISE_DIRS;
+  const rgNoiseDirs = noIgnore ? RG_NO_IGNORE_NOISE_DIRS : DEFAULT_IGNORE_DIRS;
   for (const dir of rgNoiseDirs) {
     if (
       !rootSegments.includes(dir) &&
@@ -1046,6 +1006,381 @@ function compileExcludeMatcher(
   };
 }
 
+interface RgStreamFileState {
+  keptMatches: number;
+  lastKeptMatchLine: number;
+  fileCapped: boolean;
+  lines: Map<number, SearchLine>;
+}
+
+interface RgStreamedResult {
+  exitCode: number | null;
+  timedOut: boolean;
+  stdoutTruncated: boolean;
+  stderr: string;
+  error?: string;
+  earlyStopped: boolean;
+  orderedFiles: string[];
+  byFile: Map<string, RgStreamFileState>;
+  sawExtraMatch: boolean;
+  anyFileTruncated: boolean;
+}
+
+function runRgJsonStream(params: {
+  rgBin: string;
+  args: string[];
+  cwd: string;
+  baseCwd: string;
+  timeoutMs: number;
+  maxOutputBytes: number;
+  maxResults: number;
+  perFileCap: number;
+  contextLines: number;
+  multiline: boolean;
+  matchesType: (file: string) => boolean;
+}): Promise<RgStreamedResult> {
+  const {
+    rgBin,
+    args,
+    cwd,
+    baseCwd,
+    timeoutMs,
+    maxOutputBytes,
+    maxResults,
+    perFileCap,
+    contextLines,
+    multiline,
+    matchesType,
+  } = params;
+
+  return new Promise<RgStreamedResult>((resolve) => {
+    const orderedFiles: string[] = [];
+    const byFile = new Map<string, RgStreamFileState>();
+    let totalKeptMatches = 0;
+    let sawExtraMatch = false;
+    let anyFileTruncated = false;
+    let skipCurrentFile = false;
+
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutTruncated = false;
+    let timedOut = false;
+    let earlyStopped = false;
+    let settled = false;
+    let pendingChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(rgBin, args, {
+        cwd,
+        shell: false,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      resolve({
+        exitCode: null,
+        timedOut: false,
+        stdoutTruncated: false,
+        stderr: "",
+        error: err instanceof Error ? err.message : String(err),
+        earlyStopped: false,
+        orderedFiles,
+        byFile,
+        sawExtraMatch,
+        anyFileTruncated,
+      });
+      return;
+    }
+
+    let killFallbackTimer: NodeJS.Timeout | null = null;
+    const finish = (exitCode: number | null, error?: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killFallbackTimer) clearTimeout(killFallbackTimer);
+      resolve({
+        exitCode,
+        timedOut,
+        stdoutTruncated,
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        error,
+        earlyStopped,
+        orderedFiles,
+        byFile,
+        sawExtraMatch,
+        anyFileTruncated,
+      });
+    };
+
+    const stopChild = (isTimeout: boolean): void => {
+      if (isTimeout) timedOut = true;
+      else earlyStopped = true;
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Already exited
+      }
+      if (!killFallbackTimer) {
+        killFallbackTimer = setTimeout(() => {
+          finish(null);
+        }, 300);
+        killFallbackTimer.unref();
+      }
+    };
+
+    const timer = setTimeout(() => {
+      stopChild(true);
+    }, Math.max(250, timeoutMs));
+    timer.unref();
+
+    const processJsonLine = (rawLine: string): boolean => {
+      if (!rawLine.trim()) return true;
+      let ev: {
+        type?: string;
+        data?: {
+          path?: { text?: string; bytes?: string };
+          line_number?: number;
+          lines?: { text?: string; bytes?: string };
+          submatches?: Array<{ start?: number; end?: number }>;
+        };
+      };
+      try {
+        ev = JSON.parse(rawLine);
+      } catch {
+        return true;
+      }
+
+      if (ev.type === "begin") {
+        const rawFile =
+          ev.data?.path?.text ??
+          (ev.data?.path?.bytes
+            ? Buffer.from(ev.data.path.bytes, "base64").toString("utf8")
+            : undefined);
+        skipCurrentFile = Boolean(!rawFile || !matchesType(rawFile));
+        return true;
+      }
+
+      if (ev.type === "end") {
+        skipCurrentFile = false;
+        if (totalKeptMatches >= maxResults && sawExtraMatch) {
+          stopChild(false);
+          return false;
+        }
+        return true;
+      }
+
+      if (skipCurrentFile || (ev.type !== "match" && ev.type !== "context")) {
+        return true;
+      }
+
+      const rawFile =
+        ev.data?.path?.text ??
+        (ev.data?.path?.bytes
+          ? Buffer.from(ev.data.path.bytes, "base64").toString("utf8")
+          : undefined);
+      const lineNumber = ev.data?.line_number;
+      if (!rawFile || typeof lineNumber !== "number" || !matchesType(rawFile)) {
+        return true;
+      }
+
+      const relFile = relativeFile(baseCwd, rawFile);
+      let fileState = byFile.get(relFile);
+      if (!fileState) {
+        if (totalKeptMatches >= maxResults && ev.type === "context") {
+          return true;
+        }
+        fileState = {
+          keptMatches: 0,
+          lastKeptMatchLine: -1,
+          fileCapped: false,
+          lines: new Map<number, SearchLine>(),
+        };
+        byFile.set(relFile, fileState);
+        orderedFiles.push(relFile);
+      }
+
+      const rawBuf = ev.data?.lines?.bytes ? Buffer.from(ev.data.lines.bytes, "base64") : null;
+      const rawText = ev.data?.lines?.text ?? (rawBuf ? rawBuf.toString("utf8") : "");
+      const lineText = rawText.replace(/\r?\n$/, "");
+
+      if (ev.type === "context") {
+        if (fileState.fileCapped || totalKeptMatches >= maxResults) {
+          if (
+            fileState.lastKeptMatchLine !== -1 &&
+            lineNumber <= fileState.lastKeptMatchLine + contextLines
+          ) {
+            if (!fileState.lines.has(lineNumber)) {
+              fileState.lines.set(lineNumber, { lineNumber, text: lineText, isMatch: false });
+            }
+          } else if (totalKeptMatches >= maxResults && sawExtraMatch) {
+            stopChild(false);
+            return false;
+          }
+        } else if (!fileState.lines.has(lineNumber)) {
+          fileState.lines.set(lineNumber, { lineNumber, text: lineText, isMatch: false });
+        }
+        return true;
+      }
+
+      // ev.type === "match"
+      const submatchRanges: Array<{ start: number; end: number }> = [];
+      if (Array.isArray(ev.data?.submatches) && ev.data.submatches.length > 0) {
+        let utf8Buf = rawBuf;
+        const isAsciiOnly = !utf8Buf && Buffer.byteLength(rawText, "utf8") === rawText.length;
+        const byteToChar = (byteOffset: number): number => {
+          if (byteOffset <= 0) return 0;
+          if (isAsciiOnly) return Math.min(byteOffset, rawText.length);
+          if (!utf8Buf) utf8Buf = Buffer.from(rawText, "utf8");
+          const clamped = Math.min(byteOffset, utf8Buf.length);
+          return utf8Buf.subarray(0, clamped).toString("utf8").length;
+        };
+        for (const sm of ev.data.submatches) {
+          if (typeof sm?.start !== "number") continue;
+          const start = byteToChar(sm.start);
+          const end = typeof sm.end === "number" ? Math.max(start, byteToChar(sm.end)) : start;
+          submatchRanges.push({ start, end });
+        }
+      }
+
+      // A multiline match event spans several lines; each one counts as a match.
+      const segments = multiline ? lineText.split(/\r?\n/) : [lineText];
+      let segStart = 0;
+      for (const [offset, text] of segments.entries()) {
+        const segEnd = segStart + text.length;
+        const line = lineNumber + offset;
+        if (!fileState.lines.get(line)?.isMatch) {
+          const atGlobalCap = totalKeptMatches >= maxResults;
+          const atFileCap = fileState.keptMatches >= perFileCap;
+          if (atGlobalCap || atFileCap) {
+            sawExtraMatch = true;
+            if (atFileCap) {
+              anyFileTruncated = true;
+              fileState.fileCapped = true;
+            }
+            if (
+              fileState.lastKeptMatchLine !== -1 &&
+              line <= fileState.lastKeptMatchLine + contextLines &&
+              !fileState.lines.has(line)
+            ) {
+              fileState.lines.set(line, { lineNumber: line, text, isMatch: false });
+            }
+            if (
+              atGlobalCap &&
+              (fileState.lastKeptMatchLine === -1 || line > fileState.lastKeptMatchLine + contextLines)
+            ) {
+              stopChild(false);
+              return false;
+            }
+          } else {
+            let matchStart: number | undefined;
+            let matchEnd: number | undefined;
+            if (submatchRanges.length > 0) {
+              const hit = submatchRanges.find((r) =>
+                r.start === r.end
+                  ? r.start >= segStart && r.start <= segEnd
+                  : r.start <= segEnd && r.end > segStart,
+              );
+              if (hit) {
+                matchStart = Math.max(0, Math.min(hit.start - segStart, text.length));
+                matchEnd = Math.max(matchStart, Math.min(hit.end - segStart, text.length));
+              }
+            }
+            fileState.lines.set(line, {
+              lineNumber: line,
+              text,
+              isMatch: true,
+              ...(matchStart !== undefined ? { matchStart, matchEnd } : {}),
+            });
+            fileState.keptMatches += 1;
+            fileState.lastKeptMatchLine = line;
+            totalKeptMatches += 1;
+          }
+        }
+        segStart = segEnd;
+        if (rawText[segStart] === "\r" && rawText[segStart + 1] === "\n") {
+          segStart += 2;
+        } else if (rawText[segStart] === "\n") {
+          segStart += 1;
+        }
+      }
+      return true;
+    };
+
+    const processCompleteText = (text: string): void => {
+      let start = 0;
+      while (start < text.length) {
+        const nl = text.indexOf("\n", start);
+        const line = nl === -1 ? text.slice(start) : text.slice(start, nl);
+        if (!processJsonLine(line)) return;
+        if (nl === -1) break;
+        start = nl + 1;
+      }
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (earlyStopped || timedOut || stdoutTruncated) return;
+      let slice = chunk;
+      if (stdoutBytes + chunk.length > maxOutputBytes) {
+        const remaining = maxOutputBytes - stdoutBytes;
+        slice = remaining > 0 ? chunk.subarray(0, remaining) : Buffer.alloc(0);
+        stdoutBytes = maxOutputBytes;
+        stdoutTruncated = true;
+      } else {
+        stdoutBytes += chunk.length;
+      }
+
+      if (slice.length > 0) {
+        const lastNl = slice.lastIndexOf(0x0a);
+        if (lastNl === -1) {
+          pendingChunks.push(slice);
+        } else {
+          const completeBuf =
+            pendingChunks.length > 0
+              ? Buffer.concat([...pendingChunks, slice.subarray(0, lastNl + 1)])
+              : slice.subarray(0, lastNl + 1);
+          pendingChunks = lastNl + 1 < slice.length ? [slice.subarray(lastNl + 1)] : [];
+          processCompleteText(completeBuf.toString("utf8"));
+        }
+      }
+
+      if (stdoutTruncated && !earlyStopped && !timedOut) {
+        pendingChunks = [];
+        stopChild(true);
+        // stdoutTruncated should not mark timedOut=true
+        timedOut = false;
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderrBytes >= 64 * 1024) return;
+      const remaining = 64 * 1024 - stderrBytes;
+      if (chunk.length > remaining) {
+        stderrChunks.push(chunk.subarray(0, remaining));
+        stderrBytes += remaining;
+      } else {
+        stderrChunks.push(chunk);
+        stderrBytes += chunk.length;
+      }
+    });
+
+    child.on("error", (err) => {
+      finish(null, err.message);
+    });
+
+    child.on("close", (code) => {
+      if (!earlyStopped && !timedOut && !stdoutTruncated && pendingChunks.length > 0) {
+        processCompleteText(Buffer.concat(pendingChunks).toString("utf8"));
+        pendingChunks = [];
+      }
+      finish(code);
+    });
+  });
+}
+
 async function runTextOrRegexWithRg(
   query: SearchQuery,
   searchRoot: string,
@@ -1128,6 +1463,7 @@ async function runTextOrRegexWithRg(
     );
   }
 
+  const rgBin = (await resolveRipgrepPath()) ?? "rg";
   let rgTimedOut = false;
   const runRg = async (
     runArgs: string[],
@@ -1146,7 +1482,7 @@ async function runTextOrRegexWithRg(
         truncated: false,
       };
     }
-    const res = await execBinaryAsync("rg", runArgs, {
+    const res = await execBinaryAsync(rgBin, runArgs, {
       cwd: baseCwd,
       timeoutMs: Math.max(250, Math.min(15_000, remainingMs)),
       maxOutputBytes: 2 * 1024 * 1024,
@@ -1157,10 +1493,6 @@ async function runTextOrRegexWithRg(
     if (res.error) {
       throw new Error(`rg spawn error: ${res.error}`);
     }
-    // rg exit code 0 = matches found, 1 = no matches, 2 = error (e.g. bad regex or ENOENT).
-    // In Pass 2 over explicit files from Pass 1, the regex is already validated; exit code 2
-    // with empty stderr (--no-messages) means a listed file vanished mid-search while stdout
-    // still carries valid JSON matches for the remaining files.
     if (res.exitCode === 2 && !(opts?.allowPartialError && !res.stderr.trim())) {
       throw new Error(res.stderr.trim() || `rg failed for pattern: ${query.pattern}`);
     }
@@ -1208,220 +1540,79 @@ async function runTextOrRegexWithRg(
     };
   }
 
-  // Request perFileCap + 1 so hitting the per-file cap still shows as `truncated`.
-  const maxCountArgs = query.multiline ? [] : ["--max-count", String(perFileCap + 1)];
-  let chosen: Array<{ rawFile: string; relFile: string; count: number }>;
-  let truncated = false;
+  const remainingMs = getRemainingMs(budget.callDeadline);
+  if (remainingMs <= 0) {
+    return { files: [], totalMatches: 0, truncated: true, budgetExceeded: true };
+  }
 
-  if (isFileTarget) {
-    // Single-file searches have no multi-file thread ordering nondeterminism;
-    // skip the counting pass to avoid spawning rg twice.
-    chosen = [
-      {
-        rawFile: searchRoot,
-        relFile: relativeFile(baseCwd, searchRoot),
-        count: Number.POSITIVE_INFINITY,
-      },
-    ];
-  } else {
-    // rg reports files in thread order, so the kept files are chosen from per-file
-    // counts in path order, and only those files are searched for lines.
-    const counts = await runRg([
+  // Request perFileCap + 1 so hitting the per-file cap still shows as `truncated`.
+  const maxCountArgs = ["--max-count", String(perFileCap + 1)];
+  const sortArgs = !isFileTarget
+    ? [query.sortBy === "mtime" ? "--sortr=modified" : "--sort=path"]
+    : [];
+  const streamRes = await runRgJsonStream({
+    rgBin,
+    args: [
       ...args,
+      ...sortArgs,
       ...maxCountArgs,
-      "--count",
-      "--with-filename",
-      "--null",
+      "--json",
+      ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
       "--",
       query.pattern,
       rgSearchTarget,
-    ]);
-    const counted: Array<{ rawFile: string; relFile: string; count: number }> = [];
-    // The text after the last newline is empty or a record cut by the output budget.
-    for (const record of counts.stdout.split("\n").slice(0, -1)) {
-      const sep = record.lastIndexOf("\0");
-      const count = Number(record.slice(sep + 1));
-      if (sep <= 0 || !Number.isInteger(count) || count <= 0) continue;
-      const rawFile = record.slice(0, sep);
-      if (!matchesType(rawFile)) continue;
-      counted.push({ rawFile, relFile: relativeFile(baseCwd, rawFile), count });
-    }
-    counted.sort((a, b) => (a.relFile < b.relFile ? -1 : a.relFile > b.relFile ? 1 : 0));
+    ],
+    cwd: baseCwd,
+    baseCwd,
+    timeoutMs: Math.min(15_000, remainingMs),
+    maxOutputBytes: 2 * 1024 * 1024,
+    maxResults,
+    perFileCap,
+    contextLines,
+    multiline: Boolean(query.multiline),
+    matchesType,
+  });
 
-    // A multiline count is a lower bound on the matched lines, so the chosen files
-    // still cover maxResults.
-    chosen = [];
-    let coveredMatches = 0;
-    for (const item of counted) {
-      if (coveredMatches >= maxResults) break;
-      chosen.push(item);
-      coveredMatches += query.multiline ? item.count : Math.min(item.count, perFileCap);
-    }
-    truncated = cutShort(counts) || chosen.length < counted.length;
-    if (chosen.length === 0) {
-      return {
-        files: [],
-        totalMatches: 0,
-        truncated,
-        ...(rgTimedOut ? { budgetExceeded: true } : {}),
-      };
-    }
+  if (streamRes.timedOut) {
+    rgTimedOut = true;
+  }
+  if (streamRes.error) {
+    throw new Error(`rg spawn error: ${streamRes.error}`);
+  }
+  if (
+    !streamRes.earlyStopped &&
+    !streamRes.timedOut &&
+    !streamRes.stdoutTruncated &&
+    streamRes.exitCode === 2 &&
+    (isFileTarget || streamRes.stderr.trim())
+  ) {
+    throw new Error(streamRes.stderr.trim() || `rg failed for pattern: ${query.pattern}`);
   }
 
-  // Pass compact relative paths (when inside baseCwd) and chunk arguments so
-  // large maxResults batches stay well below Windows' 32 KB CreateProcess limit.
-  const toRgArgPath = (rawFile: string): string => {
-    const rel = path.relative(baseCwd, path.resolve(baseCwd, rawFile));
-    const chosenPath =
-      rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
-        ? rel
-        : rawFile;
-    // Never pass bare "-" as a path argument (rg interprets "-" as stdin)
-    return chosenPath === "-" ? `.${path.sep}-` : chosenPath;
-  };
-  const rgChunks: string[][] = [];
-  let currentChunk: string[] = [];
-  let currentChunkChars = 0;
-  const maxArgChars = 20_000;
-  for (const item of chosen) {
-    const argPath = toRgArgPath(item.rawFile);
-    const est = argPath.length + 3;
-    if (currentChunk.length > 0 && currentChunkChars + est > maxArgChars) {
-      rgChunks.push(currentChunk);
-      currentChunk = [];
-      currentChunkChars = 0;
-    }
-    currentChunk.push(argPath);
-    currentChunkChars += est;
-  }
-  if (currentChunk.length > 0) rgChunks.push(currentChunk);
-
-  const byFile = new Map<string, Map<number, SearchLine>>();
-  for (const chunk of rgChunks) {
-    const res = await runRg(
-      [
-        ...args,
-        ...maxCountArgs,
-        "--json",
-        ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
-        "--",
-        query.pattern,
-        ...chunk,
-      ],
-      { allowPartialError: !isFileTarget },
-    );
-    if (cutShort(res)) truncated = true;
-
-    for (const rawLine of res.stdout.split("\n")) {
-      if (!rawLine.trim()) continue;
-      let ev: {
-        type?: string;
-        data?: {
-          path?: { text?: string; bytes?: string };
-          line_number?: number;
-          lines?: { text?: string; bytes?: string };
-          submatches?: Array<{ start?: number; end?: number }>;
-        };
-      };
-      try {
-        ev = JSON.parse(rawLine);
-      } catch {
-        continue;
-      }
-      if (ev.type !== "match" && ev.type !== "context") continue;
-      const rawFile =
-        ev.data?.path?.text ??
-        (ev.data?.path?.bytes ? Buffer.from(ev.data.path.bytes, "base64").toString("utf8") : undefined);
-      const lineNumber = ev.data?.line_number;
-      const rawBuf = ev.data?.lines?.bytes ? Buffer.from(ev.data.lines.bytes, "base64") : null;
-      const rawText = ev.data?.lines?.text ?? (rawBuf ? rawBuf.toString("utf8") : "");
-      if (!rawFile || typeof lineNumber !== "number") continue;
-
-      const relFile = relativeFile(baseCwd, rawFile);
-      let lineMap = byFile.get(relFile);
-      if (!lineMap) {
-        lineMap = new Map<number, SearchLine>();
-        byFile.set(relFile, lineMap);
-      }
-      const isMatch = ev.type === "match";
-      const submatchRanges: Array<{ start: number; end: number }> = [];
-      if (isMatch && Array.isArray(ev.data?.submatches) && ev.data.submatches.length > 0) {
-        let utf8Buf = rawBuf;
-        const isAsciiOnly = !utf8Buf && Buffer.byteLength(rawText, "utf8") === rawText.length;
-        const byteToChar = (byteOffset: number): number => {
-          if (byteOffset <= 0) return 0;
-          if (isAsciiOnly) return Math.min(byteOffset, rawText.length);
-          if (!utf8Buf) utf8Buf = Buffer.from(rawText, "utf8");
-          const clamped = Math.min(byteOffset, utf8Buf.length);
-          return utf8Buf.subarray(0, clamped).toString("utf8").length;
-        };
-        for (const sm of ev.data.submatches) {
-          if (typeof sm?.start !== "number") continue;
-          const start = byteToChar(sm.start);
-          const end = typeof sm.end === "number" ? Math.max(start, byteToChar(sm.end)) : start;
-          submatchRanges.push({ start, end });
-        }
-      }
-
-      const lineText = rawText.replace(/\r?\n$/, "");
-      // A multiline match event spans several lines; each one counts as a match.
-      const segments = isMatch && query.multiline ? lineText.split(/\r?\n/) : [lineText];
-      let segStart = 0;
-      for (const [offset, text] of segments.entries()) {
-        const segEnd = segStart + text.length;
-        const line = lineNumber + offset;
-        if (!lineMap.get(line)?.isMatch) {
-          let matchStart: number | undefined;
-          let matchEnd: number | undefined;
-          if (isMatch && submatchRanges.length > 0) {
-            const hit = submatchRanges.find((r) =>
-              r.start === r.end
-                ? r.start >= segStart && r.start <= segEnd
-                : r.start <= segEnd && r.end > segStart,
-            );
-            if (hit) {
-              matchStart = Math.max(0, Math.min(hit.start - segStart, text.length));
-              matchEnd = Math.max(matchStart, Math.min(hit.end - segStart, text.length));
-            }
-          }
-          lineMap.set(line, {
-            lineNumber: line,
-            text,
-            isMatch,
-            ...(matchStart !== undefined ? { matchStart, matchEnd } : {}),
-          });
-        }
-        segStart = segEnd;
-        if (rawText[segStart] === "\r" && rawText[segStart + 1] === "\n") {
-          segStart += 2;
-        } else if (rawText[segStart] === "\n") {
-          segStart += 1;
-        }
-      }
-    }
-  }
-
-  // Keep matches in path and line order up to maxResults. Without multiline, a
-  // file keeps at most its counted matches: rg searches an explicitly named
-  // binary file past the NUL byte at which the counting pass stopped.
   const files: FileMatches[] = [];
   let totalMatches = 0;
-  for (const { relFile, count } of chosen) {
+  let truncated =
+    streamRes.sawExtraMatch ||
+    streamRes.anyFileTruncated ||
+    streamRes.stdoutTruncated ||
+    streamRes.timedOut ||
+    (!streamRes.earlyStopped && streamRes.exitCode === null);
+
+  for (const relFile of streamRes.orderedFiles) {
     if (totalMatches >= maxResults) {
       truncated = true;
       break;
     }
-    const fileCap = query.multiline ? maxResults : Math.min(count, perFileCap);
-    const budget = Math.min(fileCap, maxResults - totalMatches);
-    const sorted = [...(byFile.get(relFile)?.values() ?? [])].sort(
-      (a, b) => a.lineNumber - b.lineNumber,
-    );
+    const state = streamRes.byFile.get(relFile);
+    if (!state || state.keptMatches === 0) continue;
+    const budgetRemaining = Math.min(perFileCap, maxResults - totalMatches);
+    const sorted = [...state.lines.values()].sort((a, b) => a.lineNumber - b.lineNumber);
     const lines: SearchLine[] = [];
     let kept = 0;
     let lastKeptMatchLine = -1;
     for (const line of sorted) {
       if (line.isMatch) {
-        if (kept === budget) {
+        if (kept === budgetRemaining) {
           truncated = true;
           if (
             lastKeptMatchLine !== -1 &&
@@ -1434,9 +1625,7 @@ async function runTextOrRegexWithRg(
         kept += 1;
         lastKeptMatchLine = line.lineNumber;
         lines.push(line);
-      } else if (kept < budget || line.lineNumber <= lastKeptMatchLine + contextLines) {
-        // Before the budget is spent, a context line belongs to a kept match;
-        // afterwards only the after-context of the last kept match remains.
+      } else if (kept < budgetRemaining || line.lineNumber <= lastKeptMatchLine + contextLines) {
         lines.push(line);
       }
     }
@@ -1598,30 +1787,88 @@ async function runTextOrRegexWithNode(
       searchRoot,
       rawGlob && !globNegated ? rawGlob : null,
     );
-    const walkRemainingMs = getEffectiveWalkTimeoutMs(budget);
-    if (walkRemainingMs <= 0) {
-      return { files: [], totalMatches: 0, truncated: true, budgetExceeded: true };
-    }
     const walkMaxDepth = queryMaxDepth !== undefined ? queryMaxDepth - 1 : undefined;
     const globDirFilter = rawGlob && !globNegated ? compileGlobDirFilter(rawGlob) : null;
-    const combinedDirFilter = combineDirFilters(
-      excludeMatcher.hasExcludes
-        ? (relPosixDir, dirName) => !excludeMatcher.isDirExcluded(relPosixDir, dirName)
-        : undefined,
-      globDirFilter ?? undefined,
-    );
-    const walked = await walkFiles(searchRoot, {
-      maxFiles: 8000,
+    const targetedIgnoreDirs =
+      rawGlob && !globNegated
+        ? [...(query.noIgnore === true ? RG_NO_IGNORE_NOISE_DIRS : DEFAULT_IGNORE_DIRS)].filter(
+            (dir) => globTargetsDir(rawGlob, dir),
+          )
+        : [];
+    const cacheKey = buildDirCacheKey({
+      searchRoot,
+      noIgnore: query.noIgnore === true,
+      maxDepth: queryMaxDepth,
       includeHidden,
-      ignoreDirs,
-      fileFilter: excludeMatcher.hasExcludes
-        ? (relPosix) => globMatchesFile(relPosix) && !excludeMatcher.isFileExcluded(relPosix)
-        : globMatchesFile,
-      ...(combinedDirFilter ? { dirFilter: combinedDirFilter } : {}),
-      timeoutMs: walkRemainingMs,
-      maxDirs: budget.walkMaxDirs,
-      ...(walkMaxDepth !== undefined ? { maxDepth: walkMaxDepth } : {}),
+      excludes,
+      targetedIgnoreDirs,
     });
+    const canUseCache =
+      budget.dirListCache.has(cacheKey) ||
+      (!globDirFilter &&
+        ((!rawGlob && !typeGlobs) || (budget.dirListKeyCounts.get(cacheKey) ?? 0) >= 2));
+
+    let walked: { files: string[]; truncated: boolean; timedOut?: boolean; dirsTruncated?: boolean } | null =
+      null;
+    if (canUseCache) {
+      const cached = await getOrPopulateSharedDirList({
+        cacheKey,
+        searchRoot,
+        baseCwd,
+        noIgnore: query.noIgnore === true,
+        includeHidden,
+        ignoreDirs,
+        queryMaxDepth,
+        batchSize: queryBatchSize,
+        excludeMatcher,
+        budget,
+        useRg: false,
+      });
+      if (cached) {
+        const needsNarrowFallback =
+          cached.truncated &&
+          !cached.timedOut &&
+          !cached.dirsTruncated &&
+          Boolean(rawGlob || typeGlobs);
+        if (!needsNarrowFallback) {
+          const filtered =
+            rawGlob || typeGlobs
+              ? cached.filesRelFromRoot.filter(globMatchesFile)
+              : cached.filesRelFromRoot;
+          walked = {
+            files: filtered,
+            truncated: cached.truncated,
+            ...(cached.timedOut ? { timedOut: true } : {}),
+            ...(cached.dirsTruncated ? { dirsTruncated: true } : {}),
+          };
+        }
+      }
+    }
+
+    if (!walked) {
+      const walkRemainingMs = getEffectiveWalkTimeoutMs(budget);
+      if (walkRemainingMs <= 0) {
+        return { files: [], totalMatches: 0, truncated: true, budgetExceeded: true };
+      }
+      const combinedDirFilter = combineDirFilters(
+        excludeMatcher.hasExcludes
+          ? (relPosixDir, dirName) => !excludeMatcher.isDirExcluded(relPosixDir, dirName)
+          : undefined,
+        globDirFilter ?? undefined,
+      );
+      walked = await walkFiles(searchRoot, {
+        maxFiles: 8000,
+        includeHidden,
+        ignoreDirs,
+        fileFilter: excludeMatcher.hasExcludes
+          ? (relPosix) => globMatchesFile(relPosix) && !excludeMatcher.isFileExcluded(relPosix)
+          : globMatchesFile,
+        ...(combinedDirFilter ? { dirFilter: combinedDirFilter } : {}),
+        timeoutMs: walkRemainingMs,
+        maxDirs: budget.walkMaxDirs,
+        ...(walkMaxDepth !== undefined ? { maxDepth: walkMaxDepth } : {}),
+      });
+    }
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
       discoveryBudgetExceeded = true;
@@ -1780,26 +2027,39 @@ async function runTextOrRegexWithNode(
               lines = content.split(/\r?\n/);
               if (lines.length > 0 && lines.at(-1) === "") lines.pop();
             }
+          } else if (summary) {
+            // Avoid allocating a full line array in summary modes.
+            let pos = 0;
+            const len = content.length;
+            while (pos < len) {
+              const nl = content.indexOf("\n", pos);
+              const rawEnd = nl === -1 ? len : nl;
+              const lineEnd =
+                rawEnd > pos && content.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+              const line = content.slice(pos, lineEnd);
+              if (regex.test(line)) {
+                count++;
+                if (query.outputMode === "files_with_matches") break;
+              }
+              if (nl === -1) break;
+              pos = nl + 1;
+            }
           } else {
             lines = content.split(/\r?\n/);
             if (lines.length > 0 && lines.at(-1) === "") lines.pop();
             for (let idx = 0; idx < lines.length; idx++) {
               const line = lines[idx]!;
-              const hit = summary ? (regex.test(line) ? { index: 0, length: 0 } : null) : (() => {
-                const m = regex.exec(line);
-                return m ? { index: m.index, length: m[0].length } : null;
-              })();
-              if (hit) {
-                if (!summary && matchedLines.length >= perFileCap) {
+              const m = regex.exec(line);
+              if (m) {
+                if (matchedLines.length >= perFileCap) {
                   fileTruncated = true;
                   break;
                 }
                 matchedLines.push({
                   lineIndex: idx,
-                  matchStart: hit.index,
-                  matchEnd: hit.index + hit.length,
+                  matchStart: m.index,
+                  matchEnd: m.index + m[0].length,
                 });
-                if (query.outputMode === "files_with_matches") break;
               }
             }
             count = matchedLines.length;
@@ -1869,7 +2129,10 @@ interface GlobFallbackPlan {
   emptyMessage: string;
 }
 
-function buildGlobFallbackPlan(pattern: string): GlobFallbackPlan | null {
+function buildGlobFallbackPlan(
+  pattern: string,
+  entryNoun: "files" | "directories" | "entries" = "files",
+): GlobFallbackPlan | null {
   // Case 1: Regex alternation (`a|b|c`) accidentally passed to a glob query
   if (!pattern.includes("{") && pattern.includes("|")) {
     const terms = pattern
@@ -1896,8 +2159,8 @@ function buildGlobFallbackPlan(pattern: string): GlobFallbackPlan | null {
       const label = allBare ? `**/*{${terms.join(",")}}*` : `{${terms.join(",")}}`;
       return {
         match: (relPosix, base) => termMatchers.some((fn) => fn(relPosix, base)),
-        matchedNote: `[note: exact glob matched 0 files; auto-expanded regex '|' to "${label}" (glob uses * and {a,b}, not |)]`,
-        emptyMessage: "(no files matched; hint: glob uses * and {a,b}, not regex |)",
+        matchedNote: `[note: exact glob matched 0 ${entryNoun}; auto-expanded regex '|' to "${label}" (glob uses * and {a,b}, not |)]`,
+        emptyMessage: `(no ${entryNoun} matched; hint: glob uses * and {a,b}, not regex |)`,
       };
     }
   }
@@ -1907,33 +2170,242 @@ function buildGlobFallbackPlan(pattern: string): GlobFallbackPlan | null {
     const needle = pattern.toLowerCase();
     return {
       match: (relPosix) => relPosix.toLowerCase().includes(needle),
-      matchedNote: `[note: exact glob "${pattern}" matched 0 files; showing case-insensitive path matches for "*${pattern}*"]`,
-      emptyMessage: "(no files matched)",
+      matchedNote: `[note: exact glob "${pattern}" matched 0 ${entryNoun}; showing case-insensitive path matches for "*${pattern}*"]`,
+      emptyMessage: `(no ${entryNoun} matched)`,
     };
   }
 
   return null;
 }
 
+type WalkEntryMode = "files" | "dirs" | "both";
+
+function resolveGlobEntryMode(query: Pick<SearchQuery, "includeDirs" | "onlyDirs">): WalkEntryMode {
+  if (query.onlyDirs === true) return "dirs";
+  if (query.includeDirs === true) return "both";
+  return "files";
+}
+
+function buildDirCacheKey(params: {
+  searchRoot: string;
+  noIgnore: boolean;
+  maxDepth: number | undefined;
+  includeHidden: boolean;
+  excludes: string[];
+  targetedIgnoreDirs: string[];
+  entryMode?: WalkEntryMode;
+}): string {
+  const normExcludes = params.excludes
+    .map(normalizeExcludePattern)
+    .filter(Boolean)
+    .sort();
+  const normTargeted = [...params.targetedIgnoreDirs].sort();
+  return JSON.stringify([
+    params.searchRoot,
+    params.noIgnore,
+    params.maxDepth ?? null,
+    params.includeHidden,
+    normExcludes,
+    normTargeted,
+    params.entryMode ?? "files",
+  ]);
+}
+
+async function runRgFiles(params: {
+  searchRoot: string;
+  baseCwd: string;
+  noIgnore: boolean;
+  includeHidden: boolean;
+  queryMaxDepth?: number;
+  batchSize: number;
+  excludeMatcher: ExcludeMatcher;
+  budget: QueryBudgetContext;
+  typeGlobs?: string[] | null;
+  matchesType?: (file: string) => boolean;
+  positiveRgGlob?: string | null;
+  sortByMtime?: boolean;
+}): Promise<{ files: string[]; truncated: boolean; timedOut: boolean } | null> {
+  const remainingMs = getRemainingMs(params.budget.callDeadline);
+  if (remainingMs <= 0) {
+    return { files: [], truncated: true, timedOut: true };
+  }
+  const rgBin = (await resolveRipgrepPath()) ?? "rg";
+  const { rootSegments } = resolveRgTargetContext(params.baseCwd, params.searchRoot);
+  const args = ["--files", "--null", "--no-config", "--no-messages"];
+  if (params.noIgnore) {
+    args.push("--no-ignore");
+  }
+  if (params.includeHidden) {
+    args.push("--hidden");
+  }
+  if (params.typeGlobs) {
+    for (const glob of params.typeGlobs) args.push("--type-add", `agyfilter:${glob}`);
+    args.push("--type", "agyfilter");
+  }
+  if (params.positiveRgGlob) {
+    args.push(`--glob=${params.positiveRgGlob}`);
+  }
+  if (params.queryMaxDepth !== undefined) {
+    args.push("--max-depth", String(params.queryMaxDepth));
+  }
+  if (params.sortByMtime) {
+    args.push("--sortr=modified");
+  }
+  const rgThreads = computeRgThreads(params.batchSize);
+  if (rgThreads > 0) {
+    args.push("--threads", String(rgThreads));
+  }
+  appendRgNoiseAndExcludeArgs(
+    args,
+    params.noIgnore,
+    rootSegments,
+    params.positiveRgGlob ?? null,
+    params.excludeMatcher,
+  );
+  args.push("--", ".");
+
+  const res = await execBinaryAsync(rgBin, args, {
+    cwd: params.searchRoot,
+    timeoutMs: Math.max(250, Math.min(15_000, remainingMs)),
+    maxOutputBytes: 2 * 1024 * 1024,
+  });
+  const rgErrored =
+    Boolean(res.error) ||
+    (res.exitCode === 2 && !res.stdout && Boolean(res.stderr.trim()));
+  if (rgErrored) {
+    return null;
+  }
+
+  const files: string[] = [];
+  const out = res.stdout;
+  let pos = 0;
+  while (pos < out.length) {
+    const nul = out.indexOf("\0", pos);
+    if (nul === -1) break;
+    const rawFile = out.slice(pos, nul);
+    pos = nul + 1;
+    if (!rawFile) continue;
+    const relPosix = toPosixPath(rawFile).replace(/^\.\//, "");
+    if (!relPosix) continue;
+    if (params.matchesType && !params.matchesType(relPosix)) continue;
+    if (params.excludeMatcher.hasExcludes && params.excludeMatcher.isFileExcluded(relPosix)) {
+      continue;
+    }
+    files.push(relPosix);
+  }
+  return {
+    files,
+    truncated: res.truncated || res.timedOut || res.exitCode === null,
+    timedOut: res.timedOut,
+  };
+}
+
+function getOrPopulateSharedDirList(params: {
+  cacheKey: string;
+  searchRoot: string;
+  baseCwd: string;
+  noIgnore: boolean;
+  includeHidden: boolean;
+  ignoreDirs: Set<string> | undefined;
+  queryMaxDepth?: number;
+  batchSize: number;
+  excludeMatcher: ExcludeMatcher;
+  budget: QueryBudgetContext;
+  useRg: boolean;
+  entryMode?: WalkEntryMode;
+}): Promise<CachedDirList | null> {
+  const existing = params.budget.dirListCache.get(params.cacheKey);
+  if (existing) return existing;
+
+  const entryMode = params.entryMode ?? "files";
+  const promise = (async (): Promise<CachedDirList | null> => {
+    if (entryMode === "files" && params.useRg && params.budget.walkMaxDirs === DEFAULT_WALK_MAX_DIRS) {
+      const rgRes = await runRgFiles({
+        searchRoot: params.searchRoot,
+        baseCwd: params.baseCwd,
+        noIgnore: params.noIgnore,
+        includeHidden: params.includeHidden,
+        queryMaxDepth: params.queryMaxDepth,
+        batchSize: params.batchSize,
+        excludeMatcher: params.excludeMatcher,
+        budget: params.budget,
+      });
+      if (rgRes) {
+        return {
+          filesRelFromRoot: rgRes.files,
+          truncated: rgRes.truncated,
+          ...(rgRes.timedOut ? { timedOut: true } : {}),
+        };
+      }
+    }
+
+    const walkRemainingMs = getEffectiveWalkTimeoutMs(params.budget);
+    if (walkRemainingMs <= 0) {
+      return { filesRelFromRoot: [], truncated: true, timedOut: true };
+    }
+    const walkMaxDepth =
+      params.queryMaxDepth !== undefined ? params.queryMaxDepth - 1 : undefined;
+    const walked = await walkFiles(params.searchRoot, {
+      maxFiles: 8000,
+      includeHidden: params.includeHidden,
+      ignoreDirs: params.ignoreDirs,
+      ...(entryMode === "dirs"
+        ? { onlyDirs: true }
+        : entryMode === "both"
+          ? { includeDirs: true }
+          : {}),
+      ...(params.excludeMatcher.hasExcludes
+        ? {
+            fileFilter: (relPosix) => !params.excludeMatcher.isFileExcluded(relPosix),
+            dirFilter: (relPosixDir, dirName) =>
+              !params.excludeMatcher.isDirExcluded(relPosixDir, dirName),
+          }
+        : {}),
+      timeoutMs: walkRemainingMs,
+      maxDirs: params.budget.walkMaxDirs,
+      ...(walkMaxDepth !== undefined ? { maxDepth: walkMaxDepth } : {}),
+    });
+    return {
+      filesRelFromRoot: walked.files,
+      truncated: walked.truncated,
+      ...(walked.timedOut ? { timedOut: true } : {}),
+      ...(walked.dirsTruncated ? { dirsTruncated: true } : {}),
+    };
+  })();
+
+  params.budget.dirListCache.set(params.cacheKey, promise);
+  return promise;
+}
+
 async function formatGlobWalkResult(
-  walked: { files: string[]; truncated: boolean; timedOut?: boolean; dirsTruncated?: boolean },
+  walked: {
+    files: string[];
+    truncated: boolean;
+    timedOut?: boolean;
+    dirsTruncated?: boolean;
+    preSortedMtime?: boolean;
+  },
   searchRoot: string,
   baseCwd: string,
   maxResults: number,
   sortBy: SearchQuery["sortBy"],
   notePrefix?: string,
+  entryNoun: "files" | "directories" | "entries" = "files",
 ): Promise<string> {
   const relPrefix = toPosixPath(path.relative(baseCwd, searchRoot));
   const sortedFiles = [...walked.files];
   if (sortBy === "mtime") {
-    const mtimes = new Map<string, number>();
-    for (let i = 0; i < sortedFiles.length; i += 64) {
-      await Promise.all(sortedFiles.slice(i, i + 64).map(async (file) => {
-        const stat = await fs.lstat(path.join(searchRoot, file)).catch(() => undefined);
-        mtimes.set(file, stat?.mtimeMs ?? -Infinity);
-      }));
+    if (!walked.preSortedMtime) {
+      const mtimes = new Map<string, number>();
+      for (let i = 0; i < sortedFiles.length; i += 64) {
+        await Promise.all(sortedFiles.slice(i, i + 64).map(async (file) => {
+          const statTarget = file.endsWith("/") ? file.slice(0, -1) : file;
+          const stat = await fs.lstat(path.join(searchRoot, statTarget)).catch(() => undefined);
+          mtimes.set(file, stat?.mtimeMs ?? -Infinity);
+        }));
+      }
+      sortedFiles.sort((a, b) => mtimes.get(b)! - mtimes.get(a)! || (a < b ? -1 : a > b ? 1 : 0));
     }
-    sortedFiles.sort((a, b) => mtimes.get(b)! - mtimes.get(a)! || (a < b ? -1 : a > b ? 1 : 0));
   } else {
     sortedFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }
@@ -1969,7 +2441,7 @@ async function formatGlobWalkResult(
     walked.timedOut || walked.dirsTruncated
       ? "; scan budget reached — narrow 'path' or 'glob'"
       : "";
-  const suffix = `\n... [truncated at ${maxResults} of ${totalLabel} files${dirSummary}${budgetNote}]`;
+  const suffix = `\n... [truncated at ${maxResults} of ${totalLabel} ${entryNoun}${dirSummary}${budgetNote}]`;
   return `${header}${items.join("\n")}${suffix}`;
 }
 
@@ -1982,6 +2454,7 @@ async function runGlobQuery(
   queryMaxDepth?: number,
   batchSize = 1,
   excludes: string[] = [],
+  useRg = false,
 ): Promise<string> {
   const defaultMaxResults = resolveDefaultGlobMaxResults(batchSize);
   const maxResults = clampInt(query.maxResults, 1, 300, defaultMaxResults);
@@ -1990,15 +2463,23 @@ async function runGlobQuery(
   const matcher = globToRegExp(pattern);
   const matchBasename = !pattern.includes("/");
   const includeHidden = patternTargetsHidden(pattern);
+  const entryMode = resolveGlobEntryMode(query);
+  const onlyDirs = entryMode === "dirs";
+  const includeDirs = entryMode !== "files";
+  const entryNoun: "files" | "directories" | "entries" =
+    onlyDirs ? "directories" : includeDirs ? "entries" : "files";
   const excludeMatcher = compileExcludeMatcher(excludes, baseCwd, searchRoot);
   const ignoreDirs = resolveWalkIgnoreDirs(
     query.noIgnore === true,
     searchRoot,
     query.noIgnore === true ? pattern : null,
   );
-  const fallback = buildGlobFallbackPlan(pattern);
+  const fallback = buildGlobFallbackPlan(pattern, entryNoun);
 
   if (isFileTarget) {
+    if (onlyDirs) {
+      return `(no ${entryNoun} matched)`;
+    }
     const rel = relativeFile(baseCwd, searchRoot);
     if (excludeMatcher.hasExcludes && excludeMatcher.isSingleFileExcluded(rel)) {
       return `Skipped ${rel}: matched exclude pattern`;
@@ -2011,37 +2492,232 @@ async function runGlobQuery(
         ? `${fallback.matchedNote}\n${rel}`
         : fallback.emptyMessage;
     }
-    return "(no files matched)";
-  }
-
-  const walkRemainingMs = getEffectiveWalkTimeoutMs(budget);
-  if (walkRemainingMs <= 0) {
-    return "(no files matched before scan budget reached — narrow 'path' or 'glob')";
+    return `(no ${entryNoun} matched)`;
   }
 
   const scanLimit =
     query.sortBy === "mtime"
       ? Math.max(maxResults + 1, 1000)
       : Math.max(maxResults + 1, Math.min(600, maxResults * 6));
+  const globDirFilter = !fallback ? compileGlobDirFilter(pattern) : null;
+  const patternEndsWithSlash = /\/$/.test(pattern.replace(/\\/g, "/"));
+  const matchesCandidate = (relPosix: string): boolean => {
+    const isDir = relPosix.endsWith("/");
+    if (isDir) {
+      if (patternEndsWithSlash) {
+        return matcher.test(relPosix);
+      }
+      const cleanRel = relPosix.slice(0, -1);
+      const slash = cleanRel.lastIndexOf("/");
+      const base = slash === -1 ? cleanRel : cleanRel.slice(slash + 1);
+      return matcher.test(cleanRel) || (matchBasename && matcher.test(base));
+    }
+    if (patternEndsWithSlash) return false;
+    const slash = relPosix.lastIndexOf("/");
+    const base = slash === -1 ? relPosix : relPosix.slice(slash + 1);
+    return matcher.test(relPosix) || (matchBasename && matcher.test(base));
+  };
+
+  const evaluateCandidateList = (
+    candidates: string[],
+    listTruncated: boolean,
+    timedOut?: boolean,
+    dirsTruncated?: boolean,
+    preSortedMtime?: boolean,
+  ): Promise<string> | string => {
+    const exactMatches: string[] = [];
+    const fallbackMatches: string[] = [];
+    let exactTruncated = false;
+    let fallbackHitLimit = false;
+    for (const relPosix of candidates) {
+      const cleanRel = relPosix.endsWith("/") ? relPosix.slice(0, -1) : relPosix;
+      const slash = cleanRel.lastIndexOf("/");
+      const base = slash === -1 ? cleanRel : cleanRel.slice(slash + 1);
+      if (matchesCandidate(relPosix)) {
+        if (query.sortBy === "mtime" && !preSortedMtime) {
+          exactMatches.push(relPosix);
+        } else if (exactMatches.length < scanLimit) {
+          exactMatches.push(relPosix);
+        } else {
+          exactTruncated = true;
+          break;
+        }
+      } else if (fallback && exactMatches.length === 0 && !fallbackHitLimit && fallback.match(cleanRel, base)) {
+        if (fallbackMatches.length < scanLimit) {
+          fallbackMatches.push(relPosix);
+        } else {
+          fallbackHitLimit = true;
+        }
+      }
+    }
+
+    if (exactMatches.length > 0) {
+      return formatGlobWalkResult(
+        {
+          files: exactMatches,
+          truncated: exactTruncated || listTruncated,
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(dirsTruncated ? { dirsTruncated: true } : {}),
+          ...(preSortedMtime ? { preSortedMtime: true } : {}),
+        },
+        searchRoot,
+        baseCwd,
+        maxResults,
+        query.sortBy,
+        undefined,
+        entryNoun,
+      );
+    }
+
+    if (fallback && fallbackMatches.length > 0) {
+      return formatGlobWalkResult(
+        {
+          files: fallbackMatches,
+          truncated: fallbackHitLimit || listTruncated,
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(dirsTruncated ? { dirsTruncated: true } : {}),
+          ...(preSortedMtime ? { preSortedMtime: true } : {}),
+        },
+        searchRoot,
+        baseCwd,
+        maxResults,
+        query.sortBy,
+        fallback.matchedNote,
+        entryNoun,
+      );
+    }
+
+    if (timedOut || dirsTruncated) {
+      return `(no ${entryNoun} matched before scan budget reached — narrow 'path' or 'glob')`;
+    }
+    return fallback ? fallback.emptyMessage : `(no ${entryNoun} matched)`;
+  };
+
+  // Check shared intra-batch directory/file cache across glob, fuzzy, and Node queries
+  const targetedIgnoreDirs =
+    query.noIgnore === true
+      ? RG_NO_IGNORE_NOISE_DIRS.filter((dir) => globTargetsDir(pattern, dir))
+      : [];
+  const cacheKey = buildDirCacheKey({
+    searchRoot,
+    noIgnore: query.noIgnore === true,
+    maxDepth: queryMaxDepth,
+    includeHidden,
+    excludes,
+    targetedIgnoreDirs,
+    entryMode,
+  });
+  const isBroadPattern = pattern === "*" || pattern === "**/*";
+  const canUseCache =
+    budget.dirListCache.has(cacheKey) ||
+    (!globDirFilter && (budget.dirListKeyCounts.get(cacheKey) ?? 0) >= 2);
+
+  if (canUseCache) {
+    const cached = await getOrPopulateSharedDirList({
+      cacheKey,
+      searchRoot,
+      baseCwd,
+      noIgnore: query.noIgnore === true,
+      includeHidden,
+      ignoreDirs,
+      queryMaxDepth,
+      batchSize,
+      excludeMatcher,
+      budget,
+      useRg,
+      entryMode,
+    });
+    if (cached) {
+      const needsTargetedRescan =
+        cached.truncated &&
+        !cached.timedOut &&
+        !cached.dirsTruncated &&
+        !isBroadPattern &&
+        !cached.filesRelFromRoot.some(matchesCandidate);
+      if (!needsTargetedRescan) {
+        return evaluateCandidateList(
+          cached.filesRelFromRoot,
+          cached.truncated,
+          cached.timedOut,
+          cached.dirsTruncated,
+          false,
+        );
+      }
+    }
+  }
+
+  // Fast path via ripgrep `--files` when available, files-only, and default directory budget applies
+  if (entryMode === "files" && useRg && budget.walkMaxDirs === DEFAULT_WALK_MAX_DIRS) {
+    const normalizedRgGlob = pattern
+      .replace(/\\/g, "/")
+      .replace(/^(?:\.\/)+/, "")
+      .replace(/\*{3,}/g, "**")
+      .replace(/(?:\*\*\/)+/g, "**/");
+    const positiveRgGlob =
+      !fallback && !pattern.startsWith("!") && normalizedRgGlob ? normalizedRgGlob : null;
+    const rgRes = await runRgFiles({
+      searchRoot,
+      baseCwd,
+      noIgnore: query.noIgnore === true,
+      includeHidden,
+      queryMaxDepth,
+      batchSize,
+      excludeMatcher,
+      budget,
+      positiveRgGlob,
+      sortByMtime: query.sortBy === "mtime",
+    });
+    if (rgRes) {
+      return evaluateCandidateList(
+        rgRes.files,
+        rgRes.truncated,
+        rgRes.timedOut,
+        false,
+        query.sortBy === "mtime",
+      );
+    }
+  }
+
+  const walkRemainingMs = getEffectiveWalkTimeoutMs(budget);
+  if (walkRemainingMs <= 0) {
+    return `(no ${entryNoun} matched before scan budget reached — narrow 'path' or 'glob')`;
+  }
+
   const fallbackFiles: string[] = [];
   let fallbackTruncated = false;
 
-  const globDirFilter = !fallback ? compileGlobDirFilter(pattern) : null;
-  const combinedDirFilter = combineDirFilters(
-    excludeMatcher.hasExcludes
-      ? (relPosixDir, dirName) => !excludeMatcher.isDirExcluded(relPosixDir, dirName)
-      : undefined,
-    globDirFilter ?? undefined,
-  );
+  const excludeDirFilter = excludeMatcher.hasExcludes
+    ? (relPosixDir: string, dirName: string) => !excludeMatcher.isDirExcluded(relPosixDir, dirName)
+    : undefined;
 
   const walked = await walkFiles(searchRoot, {
     maxFiles: scanLimit,
     includeHidden,
     ignoreDirs,
-    ...(combinedDirFilter ? { dirFilter: combinedDirFilter } : {}),
+    ...(onlyDirs ? { onlyDirs: true } : includeDirs ? { includeDirs: true } : {}),
+    ...(excludeDirFilter ? { dirFilter: excludeDirFilter } : {}),
+    ...(globDirFilter ? { dirDescendFilter: (relPosixDir) => globDirFilter(relPosixDir) } : {}),
+    ...(includeDirs
+      ? {
+          dirEntryFilter: (relPosixDir, dirName) => {
+            if (matchesCandidate(`${relPosixDir}/`)) {
+              return true;
+            }
+            if (fallback && !fallbackTruncated && fallback.match(relPosixDir, dirName)) {
+              if (fallbackFiles.length < scanLimit) {
+                fallbackFiles.push(`${relPosixDir}/`);
+              } else {
+                fallbackTruncated = true;
+              }
+            }
+            return false;
+          },
+        }
+      : {}),
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
     ...(walkMaxDepth !== undefined ? { maxDepth: walkMaxDepth } : {}),
+    shouldStop: () => fallbackTruncated,
     fileFilter: (relPosix) => {
       if (excludeMatcher.hasExcludes && excludeMatcher.isFileExcluded(relPosix)) {
         return false;
@@ -2063,7 +2739,7 @@ async function runGlobQuery(
   });
 
   if (walked.files.length > 0) {
-    return formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, query.sortBy);
+    return formatGlobWalkResult(walked, searchRoot, baseCwd, maxResults, query.sortBy, undefined, entryNoun);
   }
 
   if (fallback && fallbackFiles.length > 0) {
@@ -2079,18 +2755,19 @@ async function runGlobQuery(
       maxResults,
       query.sortBy,
       fallback.matchedNote,
+      entryNoun,
     );
   }
 
   if (walked.timedOut || walked.dirsTruncated) {
-    return "(no files matched before scan budget reached — narrow 'path' or 'glob')";
+    return `(no ${entryNoun} matched before scan budget reached — narrow 'path' or 'glob')`;
   }
 
   if (fallback) {
     return fallback.emptyMessage;
   }
 
-  return "(no files matched)";
+  return `(no ${entryNoun} matched)`;
 }
 
 function relativeFile(baseCwd: string, file: string): string {
@@ -2133,68 +2810,61 @@ async function runFuzzyQuery(
   let candidatesTruncated = false;
   let budgetHit = false;
 
-  if (useRg && budget.walkMaxDirs === DEFAULT_WALK_MAX_DIRS) {
-    const remainingMs = getRemainingMs(budget.callDeadline);
-    if (remainingMs <= 0) {
-      return "(no files matched before scan budget reached — narrow 'path')";
-    }
-    const { isInsideBaseCwd, rgSearchTarget, rootSegments } = resolveRgTargetContext(
-      baseCwd,
-      searchRoot,
-    );
-    const args = ["--files", "--null", "--no-config", "--no-messages"];
-    if (query.noIgnore === true) {
-      args.push("--no-ignore");
-    }
-    if (includeHidden) {
-      args.push("--hidden");
-    }
-    if (typeGlobs) {
-      for (const glob of typeGlobs) args.push("--type-add", `agyfilter:${glob}`);
-      args.push("--type", "agyfilter");
-    }
-    if (queryMaxDepth !== undefined) {
-      args.push("--max-depth", String(queryMaxDepth));
-    }
-    const rgThreads = computeRgThreads(batchSize);
-    if (rgThreads > 0) {
-      args.push("--threads", String(rgThreads));
-    }
-    appendRgNoiseAndExcludeArgs(
-      args,
-      query.noIgnore === true,
-      rootSegments,
-      null,
-      excludeMatcher,
-    );
-    args.push("--", rgSearchTarget);
+  const toDisplayRel = buildFastRelDisplayMapper(baseCwd, searchRoot);
+  const cacheKey = buildDirCacheKey({
+    searchRoot,
+    noIgnore: query.noIgnore === true,
+    maxDepth: queryMaxDepth,
+    includeHidden,
+    excludes,
+    targetedIgnoreDirs: [],
+  });
 
-    const res = await execBinaryAsync("rg", args, {
-      cwd: baseCwd,
-      timeoutMs: Math.max(250, Math.min(15_000, remainingMs)),
-      maxOutputBytes: 2 * 1024 * 1024,
+  if (budget.dirListCache.has(cacheKey) || !typeGlobs || (budget.dirListKeyCounts.get(cacheKey) ?? 0) >= 2) {
+    const cached = await getOrPopulateSharedDirList({
+      cacheKey,
+      searchRoot,
+      baseCwd,
+      noIgnore: query.noIgnore === true,
+      includeHidden,
+      ignoreDirs,
+      queryMaxDepth,
+      batchSize,
+      excludeMatcher,
+      budget,
+      useRg,
     });
-    const rgErrored =
-      Boolean(res.error) ||
-      (res.exitCode === 2 && !res.stdout && Boolean(res.stderr.trim()));
-    if (!rgErrored) {
-      const list: string[] = [];
-      const out = res.stdout;
-      let pos = 0;
-      while (pos < out.length) {
-        const nul = out.indexOf("\0", pos);
-        if (nul === -1) break;
-        const rawFile = out.slice(pos, nul);
-        pos = nul + 1;
-        if (!rawFile || !matchesType(rawFile)) continue;
-        const displayRel = isInsideBaseCwd
-          ? toPosixPath(rawFile).replace(/^\.\//, "") || path.basename(rawFile)
-          : relativeFile(baseCwd, rawFile);
-        list.push(displayRel);
+    if (cached) {
+      const needsTargetedTypeScan =
+        cached.truncated && !cached.timedOut && !cached.dirsTruncated && Boolean(typeGlobs);
+      if (!needsTargetedTypeScan) {
+        const filtered = typeGlobs
+          ? cached.filesRelFromRoot.filter(matchesType)
+          : cached.filesRelFromRoot;
+        candidates = filtered.map(toDisplayRel);
+        candidatesTruncated = cached.truncated;
+        budgetHit = Boolean(cached.timedOut || cached.dirsTruncated);
       }
-      candidates = list;
-      candidatesTruncated = res.truncated || res.timedOut || res.exitCode === null;
-      budgetHit = res.timedOut;
+    }
+  }
+
+  if (candidates === null && useRg && budget.walkMaxDirs === DEFAULT_WALK_MAX_DIRS) {
+    const rgRes = await runRgFiles({
+      searchRoot,
+      baseCwd,
+      noIgnore: query.noIgnore === true,
+      includeHidden,
+      queryMaxDepth,
+      batchSize,
+      excludeMatcher,
+      budget,
+      typeGlobs,
+      matchesType,
+    });
+    if (rgRes) {
+      candidates = rgRes.files.map(toDisplayRel);
+      candidatesTruncated = rgRes.truncated;
+      budgetHit = rgRes.timedOut;
     }
   }
 
@@ -2217,7 +2887,6 @@ async function runFuzzyQuery(
       maxDirs: budget.walkMaxDirs,
       ...(walkMaxDepth !== undefined ? { maxDepth: walkMaxDepth } : {}),
     });
-    const toDisplayRel = buildFastRelDisplayMapper(baseCwd, searchRoot);
     candidates = walked.files.map(toDisplayRel);
     candidatesTruncated = walked.truncated;
     budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
@@ -3046,6 +3715,30 @@ async function executeSingleQuery(
         ),
       );
     }
+    if (
+      query.includeDirs !== undefined &&
+      query.includeDirs !== null &&
+      typeof query.includeDirs !== "boolean"
+    ) {
+      throw new Error(
+        withValidationExample(
+          "'includeDirs' must be a boolean.",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (
+      query.onlyDirs !== undefined &&
+      query.onlyDirs !== null &&
+      typeof query.onlyDirs !== "boolean"
+    ) {
+      throw new Error(
+        withValidationExample(
+          "'onlyDirs' must be a boolean.",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
     const queryMaxDepth = normalizeQueryMaxDepth(query.maxDepth);
     const excludes = normalizeQueryExclude(query.exclude);
     const searchRoot = query.path ? resolvePath(query.path, baseCwd) : baseCwd;
@@ -3063,7 +3756,7 @@ async function executeSingleQuery(
     }
 
     if (query.type === "glob") {
-      const out = await runGlobQuery(query, searchRoot, baseCwd, targetStat.isFile(), budget, queryMaxDepth, batchSize, excludes);
+      const out = await runGlobQuery(query, searchRoot, baseCwd, targetStat.isFile(), budget, queryMaxDepth, batchSize, excludes, useRg);
       return { header, text: `${header}\n${out}` };
     }
 
@@ -3229,7 +3922,11 @@ export async function runBatchSearch(
   const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8_500);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
   const needsRg = queries.some(
-    (q) => q.type === "text" || q.type === "regex" || q.type === "fuzzy",
+    (q) =>
+      q.type === "text" ||
+      q.type === "regex" ||
+      q.type === "fuzzy" ||
+      (q.type === "glob" && q.includeDirs !== true && q.onlyDirs !== true),
   );
   const useRg =
     needsRg && !options.forceNodeFallback && (await isRipgrepAvailable());
@@ -3252,10 +3949,63 @@ export async function runBatchSearch(
     options.walkMaxDirs > 0
       ? Math.max(1, Math.trunc(options.walkMaxDirs))
       : DEFAULT_WALK_MAX_DIRS;
+
+  const dirListKeyCounts = new Map<string, number>();
+  for (const q of queries) {
+    if (!q || typeof q !== "object") continue;
+    if (
+      q.type !== "glob" &&
+      q.type !== "fuzzy" &&
+      (useRg || (q.type !== "text" && q.type !== "regex"))
+    ) {
+      continue;
+    }
+    try {
+      const maxDepth = normalizeQueryMaxDepth(q.maxDepth);
+      const excludes = normalizeQueryExclude(q.exclude);
+      const searchRoot = typeof q.path === "string" && q.path ? resolvePath(q.path, baseCwd) : baseCwd;
+      const noIgnore = q.noIgnore === true;
+      let includeHidden = false;
+      let rawPattern: string | null = null;
+      if (q.type === "glob" && typeof q.pattern === "string") {
+        const pat = q.pattern.trim() || "**/*";
+        includeHidden = patternTargetsHidden(pat);
+        if (noIgnore) rawPattern = pat;
+      } else if (q.type === "fuzzy" && typeof q.pattern === "string") {
+        includeHidden = patternTargetsHidden(q.pattern.trim());
+      } else if ((q.type === "text" || q.type === "regex") && typeof q.glob === "string") {
+        const g = q.glob.trim();
+        if (g && !g.startsWith("!")) {
+          includeHidden = patternTargetsHidden(g);
+          rawPattern = g;
+        }
+      }
+      const targetedIgnoreDirs = rawPattern
+        ? [...(noIgnore ? RG_NO_IGNORE_NOISE_DIRS : DEFAULT_IGNORE_DIRS)].filter((dir) =>
+            globTargetsDir(rawPattern!, dir),
+          )
+        : [];
+      const key = buildDirCacheKey({
+        searchRoot,
+        noIgnore,
+        maxDepth,
+        includeHidden,
+        excludes,
+        targetedIgnoreDirs,
+        entryMode: q.type === "glob" ? resolveGlobEntryMode(q) : "files",
+      });
+      dirListKeyCounts.set(key, (dirListKeyCounts.get(key) ?? 0) + 1);
+    } catch {
+      // Validation errors will be surfaced per query in executeSingleQuery.
+    }
+  }
+
   const budget: QueryBudgetContext = {
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
     walkMaxDirs,
+    dirListCache: new Map(),
+    dirListKeyCounts,
   };
 
   const batchSize = queries.length;
@@ -3441,16 +4191,16 @@ function resolveWalkIgnoreDirs(
     return ignoreDirs;
   }
   if (rawPattern) {
-    const targeted = [...WALK_DEFAULT_IGNORE_DIRS].filter((dir) =>
-      globTargetsDir(rawPattern, dir),
-    );
-    if (targeted.length > 0) {
-      const ignoreDirs = new Set(WALK_DEFAULT_IGNORE_DIRS);
-      for (const dir of targeted) ignoreDirs.delete(dir);
-      return ignoreDirs;
+    let ignoreDirs: Set<string> | null = null;
+    for (const dir of DEFAULT_IGNORE_DIRS) {
+      if (globTargetsDir(rawPattern, dir)) {
+        if (!ignoreDirs) ignoreDirs = new Set(DEFAULT_IGNORE_DIRS);
+        ignoreDirs.delete(dir);
+      }
     }
+    if (ignoreDirs) return ignoreDirs;
   }
-  return WALK_DEFAULT_IGNORE_DIRS;
+  return DEFAULT_IGNORE_DIRS;
 }
 
 function normalizeQueryMaxDepth(raw: unknown): number | undefined {

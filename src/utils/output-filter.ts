@@ -1,7 +1,7 @@
-// Matches standard ANSI CSI / OSC escape sequences
+// Matches standard ANSI CSI / OSC / nF charset / 2-byte Fe escape sequences
 const ANSI_REGEX =
   // eslint-disable-next-line no-control-regex
-  /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g;
+  /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[ -/]+[0-~]|[@-Z\\-_])/g;
 
 export function stripAnsi(text: string): string {
   return text.replace(ANSI_REGEX, "");
@@ -11,14 +11,134 @@ export function stripAnsi(text: string): string {
 const LINE_ERASE_CSI_RE = /\x1B\[(?:2K|0?K)/;
 // eslint-disable-next-line no-control-regex
 const LEADING_CLEAR_TO_EOL_RE =
-  /^(?:\x1B\[(?:[0-9;]*m|[01]?G|\?[0-9;]*[hl]))*(?:\x1B\[0?K)+/;
+  /^(?:\x1B(?:\[(?:[0-9;]*m|[01]?G|\?[0-9;]*[hl])|[ -/]+[0-~]))*(?:\x1B\[0?K)+/;
+
+const PS_CLIXML_OPEN_RE =
+  /(?:#<\s*CLIXML[ \t]*\r?\n)?<Objs\b[^>]*>/gi;
+
+/**
+ * Strip PowerShell CLIXML progress serialization blocks (e.g. "Preparing modules
+ * for first use..." emitted on stderr) while preserving any non-progress XML or
+ * ordinary stderr/stdout lines.
+ */
+export function stripPowerShellClixmlProgress(raw: string): string {
+  if (!raw.includes("<Objs") && !raw.includes("#< CLIXML")) {
+    return raw;
+  }
+
+  let out = "";
+  let cursor = 0;
+  PS_CLIXML_OPEN_RE.lastIndex = 0;
+
+  while (cursor < raw.length) {
+    PS_CLIXML_OPEN_RE.lastIndex = cursor;
+    const match = PS_CLIXML_OPEN_RE.exec(raw);
+    if (!match) {
+      out += raw.slice(cursor);
+      break;
+    }
+
+    const matchStart = match.index;
+    const openEnd = matchStart + match[0].length;
+    const closeIdx = raw.indexOf("</Objs>", openEnd);
+    if (closeIdx === -1) {
+      out += raw.slice(cursor);
+      break;
+    }
+
+    out += raw.slice(cursor, matchStart);
+    const inner = raw.slice(openEnd, closeIdx);
+    const cleanedInner = stripClixmlProgressObjects(inner);
+    if (cleanedInner.trim().length > 0) {
+      const openTagOnly = match[0].replace(/^#<\s*CLIXML[ \t]*\r?\n/, "");
+      const hasMarker = match[0].length !== openTagOnly.length;
+      out += `${hasMarker ? "#< CLIXML\n" : ""}${openTagOnly}${cleanedInner}</Objs>`;
+      cursor = closeIdx + "</Objs>".length;
+    } else {
+      let nextPos = closeIdx + "</Objs>".length;
+      if (raw[nextPos] === "\r") nextPos++;
+      if (raw[nextPos] === "\n") nextPos++;
+      cursor = nextPos;
+    }
+  }
+
+  return out;
+}
+
+function stripClixmlProgressObjects(inner: string): string {
+  if (!inner.includes("<Obj")) return inner;
+  let out = "";
+  let i = 0;
+
+  while (i < inner.length) {
+    const objStart = inner.indexOf("<Obj", i);
+    if (objStart === -1) {
+      out += inner.slice(i);
+      break;
+    }
+    const nextChar = inner[objStart + 4];
+    if (nextChar !== " " && nextChar !== "\t" && nextChar !== ">") {
+      out += inner.slice(i, objStart + 4);
+      i = objStart + 4;
+      continue;
+    }
+    const tagClose = inner.indexOf(">", objStart);
+    if (tagClose === -1) {
+      out += inner.slice(i);
+      break;
+    }
+    const openTag = inner.slice(objStart, tagClose + 1);
+    const isProgress = /\bS="progress"/i.test(openTag);
+    if (!isProgress) {
+      out += inner.slice(i, tagClose + 1);
+      i = tagClose + 1;
+      continue;
+    }
+
+    out += inner.slice(i, objStart);
+    if (openTag.endsWith("/>")) {
+      i = tagClose + 1;
+      continue;
+    }
+
+    let depth = 1;
+    let scan = tagClose + 1;
+    while (scan < inner.length && depth > 0) {
+      const nextOpen = inner.indexOf("<Obj", scan);
+      const nextEnd = inner.indexOf("</Obj>", scan);
+      if (nextEnd === -1) {
+        scan = inner.length;
+        break;
+      }
+      if (nextOpen !== -1 && nextOpen < nextEnd) {
+        const chAfter = inner[nextOpen + 4];
+        if (chAfter === " " || chAfter === "\t" || chAfter === ">") {
+          const innerTagEnd = inner.indexOf(">", nextOpen);
+          if (innerTagEnd !== -1 && !inner.slice(nextOpen, innerTagEnd + 1).endsWith("/>")) {
+            depth++;
+          }
+          scan = innerTagEnd !== -1 ? innerTagEnd + 1 : nextOpen + 4;
+          continue;
+        }
+        scan = nextOpen + 4;
+        continue;
+      }
+      depth--;
+      scan = nextEnd + "</Obj>".length;
+    }
+    i = scan;
+  }
+
+  return out;
+}
 
 /**
  * Clean terminal carriage-return progress overwrites and ANSI line-erase sequences
  * (`\x1b[2K`, `\x1b[K`, `\x1b[0K`) so cleared spinner frames never leak into output.
  */
 export function normalizeTerminalOutput(raw: string): string {
-  const rawLines = raw.replace(/\r\n/g, "\n").split("\n");
+  const cleanedRaw = stripPowerShellClixmlProgress(raw);
+  const rawLines = cleanedRaw.replace(/\r\n/g, "\n").split("\n");
   const normalizedLines: string[] = [];
 
   for (const rawLine of rawLines) {
@@ -463,7 +583,7 @@ function stripBenignZeroCounts(line: string): string {
 }
 
 const ERROR_LINE_PATTERN =
-  /(?:\berr!|\b(?:errors?|fail(?:ed|ing|ure|ures)?|exception|traceback|panic|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|not found|unexpected|undefined)\b|^\s*(?:not ok\b|[✖✕✘✗×]\s+\S|●\s+(?!Console\s*$|\((?:SSG|Static|Dynamic|ISR)\)(?:\s|$))\S)|caused by:|application failed to start|compilation error|<<<\s*(?:failure|error)|找不到符号|符号:|位置:)/i;
+  /(?:(?:^|(?<![\w./\\-]))(?:err!|(?:errors?|fail(?:ed|ing|ure|ures)?|exception|traceback|panic|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|(?:command|module)\s+not found|not found:|404\s+not found|unexpected|cannot\s+(?:read|set|destructure)\b[^\n]{0,50}\bof\s+undefined|undefined\s+(?:is\s+not\s+(?:a|an|iterable\b)|reference|symbol)))(?![\w/\\-]|\.\w)|:\s+not found\s*$|^\s*(?:not ok\b|[✖✕✘✗×]\s+\S|●\s+(?!Console\s*$|\((?:SSG|Static|Dynamic|ISR)\)(?:\s|$))\S)|caused by:|application failed to start|compilation error|<<<\s*(?:failure|error)|找不到符号|符号:|位置:)/i;
 
 const ROOT_CAUSE_HEADER_PATTERN =
   /(?:^\s*(?:description|action):|caused by:|application failed to start|⎯\s*failed tests|compilation error|^={3,}\s*(?:FAILURES|ERRORS)\s*={3,}\s*$)/i;
@@ -492,8 +612,8 @@ function hasFoldDangerToken(line: string): boolean {
 }
 
 const JSON_INFO_LOG_PATTERNS: RegExp[] = [
-  /^\s*\{"level":(?:10|20|30)\b/,
-  /^\s*\{[^}]*"level"\s*:\s*"(?:trace|debug|info)"/i,
+  /^\s*\{.*"level"\s*:\s*(?:10|20|30)\b/,
+  /^\s*\{.*"level"\s*:\s*"(?:trace|debug|info)"/i,
 ];
 
 const ALWAYS_NOISE_LINE_PATTERNS: RegExp[] = [
@@ -502,9 +622,28 @@ const ALWAYS_NOISE_LINE_PATTERNS: RegExp[] = [
   /^\(Use `node --trace-warnings/,
 ];
 
+function isJsonInfoLogLine(line: string): boolean {
+  if (!JSON_INFO_LOG_PATTERNS.some((re) => re.test(line))) return false;
+  const trimmed = line.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { level?: unknown };
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "level" in parsed) {
+        const lvl = parsed.level;
+        if (typeof lvl === "number") return lvl === 10 || lvl === 20 || lvl === 30;
+        if (typeof lvl === "string") return /^(?:trace|debug|info)$/i.test(lvl);
+        return false;
+      }
+    } catch {
+      // Fall back to regex match for truncated/non-strict JSON log lines
+    }
+  }
+  return true;
+}
+
 function isFailureNoiseLine(line: string): boolean {
   if (ALWAYS_NOISE_LINE_PATTERNS.some((re) => re.test(line))) return true;
-  if (JSON_INFO_LOG_PATTERNS.some((re) => re.test(line))) {
+  if (isJsonInfoLogLine(line)) {
     // Never strip a structured log line if it reports an actual 5xx/error/exception
     return !/"statusCode"\s*:\s*5\d\d|\b(?:error|exception|failed|fatal)\b/i.test(
       stripBenignZeroCounts(line),
@@ -867,7 +1006,7 @@ function compactLongFailureLines(lines: string[], maxChars: number): string {
     ) {
       if (firstErrorLineIdx === -1) firstErrorLineIdx = i;
       const from = Math.max(0, i - 1);
-      const to = Math.min(lines.length - 1, i + 3);
+      const to = Math.min(lines.length - 1, i + 5);
       for (let j = from; j <= to; j++) keepIndices.add(j);
     }
   }
@@ -1125,6 +1264,7 @@ export interface CompactCommandOutputMeta {
 export interface PreparedCompactCommandOutput {
   kind: "error" | "timeout" | "pass-empty" | "pass-summary" | "fail-empty" | "fail-lines";
   bodyText: string;
+  normalizedCombined?: string;
   foldedLines?: string[];
   collapsedLines: number;
   rawLines: number;
@@ -1292,6 +1432,7 @@ export function prepareCompactCommandOutput(
     return {
       kind: "error",
       bodyText: `spawn error: ${params.error}`,
+      normalizedCombined: combined,
       collapsedLines: 0,
       rawLines,
       rawChars,
@@ -1303,6 +1444,7 @@ export function prepareCompactCommandOutput(
     return {
       kind: "timeout",
       bodyText: tail ? `TIMED OUT\n${tail}` : "TIMED OUT (no output)",
+      normalizedCombined: combined,
       collapsedLines: 0,
       rawLines,
       rawChars,
@@ -1314,6 +1456,7 @@ export function prepareCompactCommandOutput(
       return {
         kind: "pass-empty",
         bodyText: "OK",
+        normalizedCombined: "",
         collapsedLines: 0,
         rawLines: 0,
         rawChars: 0,
@@ -1323,6 +1466,7 @@ export function prepareCompactCommandOutput(
     return {
       kind: summarized.kind,
       bodyText: summarized.bodyText,
+      normalizedCombined: combined,
       collapsedLines: 0,
       rawLines,
       rawChars,
@@ -1339,6 +1483,7 @@ export function prepareCompactCommandOutput(
     return {
       kind: "fail-empty",
       bodyText,
+      normalizedCombined: "",
       collapsedLines: 0,
       rawLines: 0,
       rawChars: 0,
@@ -1353,6 +1498,7 @@ export function prepareCompactCommandOutput(
   return {
     kind: "fail-lines",
     bodyText: foldedLines.join("\n"),
+    normalizedCombined: combined,
     foldedLines,
     collapsedLines,
     rawLines,

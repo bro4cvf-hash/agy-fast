@@ -1083,7 +1083,8 @@ var CLI_CHECK_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--from-file",
   "--output-mode",
   "--concurrency",
-  "--timeout"
+  "--timeout",
+  "--shell"
 ]);
 function inspectCliRunChecks(args) {
   let cliOutputMode;
@@ -1190,11 +1191,13 @@ var CLI_SEARCH_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "-p",
   "--file-type",
   "--glob-filter",
+  "--exclude",
   "--output-mode",
   "--sort-by",
   "--context",
   "-C",
-  "--max-results"
+  "--max-results",
+  "--max-depth"
 ]);
 var CLI_EDIT_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--cwd",

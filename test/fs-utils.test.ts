@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { walkFiles } from "../src/utils/fs-utils.js";
+import { DEFAULT_IGNORE_DIRS, walkFiles } from "../src/utils/fs-utils.js";
 
 type ReaddirFn = (...args: unknown[]) => Promise<unknown>;
 
@@ -470,6 +470,115 @@ describe("walkFiles budget & concurrency invariants", () => {
         assert.equal(visited.some((p) => p.includes("/generated")), false);
         assert.equal(visited.some((p) => p.includes("/.pnpm-store")), false);
         assert.equal(visited.some((p) => p.includes("/.wrangler")), false);
+      } finally {
+        spy.restore();
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("consolidates extended noise dirs in DEFAULT_IGNORE_DIRS, pre-filters before sorting, and supports shouldStop", async () => {
+    for (const dir of [
+      ".open-next",
+      ".output",
+      ".vite",
+      ".angular",
+      ".docusaurus",
+      ".serverless",
+      ".sst",
+      ".nyc_output",
+      "storybook-static",
+      "playwright-report",
+      "test-results",
+      "cdk.out",
+    ]) {
+      assert.ok(DEFAULT_IGNORE_DIRS.has(dir), `Expected DEFAULT_IGNORE_DIRS to include ${dir}`);
+    }
+
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fsutils-stop-"));
+    try {
+      await fs.mkdir(path.join(root, ".output", "server"), { recursive: true });
+      await fs.mkdir(path.join(root, "playwright-report"), { recursive: true });
+      await fs.writeFile(path.join(root, ".output", "server", "out.js"), "x\n", "utf8");
+      await fs.writeFile(path.join(root, "playwright-report", "rep.html"), "x\n", "utf8");
+
+      for (let i = 0; i < 12; i++) {
+        const sub = path.join(root, `d${String(i).padStart(2, "0")}`);
+        await fs.mkdir(sub, { recursive: true });
+        await fs.writeFile(path.join(sub, "z.ts"), "z\n", "utf8");
+        await fs.writeFile(path.join(sub, "a.ts"), "a\n", "utf8");
+        await fs.writeFile(path.join(sub, "skip.txt"), "s\n", "utf8");
+      }
+
+      // Pre-filtering preserves deterministic DFS lexicographical order
+      const filtered = await walkFiles(root, {
+        fileFilter: (rel) => rel.endsWith(".ts"),
+      });
+      assert.equal(filtered.truncated, false);
+      assert.equal(filtered.files[0], "d00/a.ts");
+      assert.equal(filtered.files[1], "d00/z.ts");
+      assert.equal(filtered.files.length, 24);
+
+      // shouldStop aborts walk early without marking timedOut or dirsTruncated
+      let seen = 0;
+      let stop = false;
+      const spy = instrumentReaddir();
+      try {
+        const stopped = await walkFiles(root, {
+          shouldStop: () => stop,
+          fileFilter: () => {
+            seen++;
+            if (seen >= 4) stop = true;
+            return false;
+          },
+        });
+        assert.equal(stopped.truncated, true);
+        assert.equal(stopped.timedOut, undefined);
+        assert.equal(stopped.dirsTruncated, undefined);
+        assert.ok(spy.getCalls() < 13, `Expected early stop before all dirs, got ${spy.getCalls()}`);
+        assert.equal(spy.getInFlight(), 0);
+      } finally {
+        spy.restore();
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("supports includeDirs, onlyDirs, dirEntryFilter, and dirDescendFilter in walkFiles", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fsutils-dirs-"));
+    try {
+      await fs.mkdir(path.join(root, "alpha", "nested", "deep"), { recursive: true });
+      await fs.mkdir(path.join(root, "beta"), { recursive: true });
+      await fs.mkdir(path.join(root, ".hidden-dir"), { recursive: true });
+      await fs.writeFile(path.join(root, "root.ts"), "r\n", "utf8");
+      await fs.writeFile(path.join(root, "alpha", "a.ts"), "a\n", "utf8");
+      await fs.writeFile(path.join(root, "alpha", "nested", "n.ts"), "n\n", "utf8");
+
+      // maxDepth: 0 with includeDirs returns immediate dirs + root files without reading subdirs
+      const spy = instrumentReaddir();
+      try {
+        const bothRoot = await walkFiles(root, { maxDepth: 0, includeDirs: true });
+        assert.deepEqual(bothRoot.files, ["alpha/", "beta/", "root.ts"]);
+        assert.equal(spy.getCalls(), 1);
+
+        spy.reset();
+        const dirsRoot = await walkFiles(root, { maxDepth: 0, onlyDirs: true });
+        assert.deepEqual(dirsRoot.files, ["alpha/", "beta/"]);
+        assert.equal(spy.getCalls(), 1);
+
+        // dirDescendFilter stops descending into alpha/nested while dirEntryFilter still emits alpha/nested/
+        spy.reset();
+        const filtered = await walkFiles(root, {
+          onlyDirs: true,
+          dirEntryFilter: (rel) => rel.startsWith("alpha/"),
+          dirDescendFilter: (rel) => rel === "alpha",
+        });
+        assert.deepEqual(filtered.files, ["alpha/nested/"]);
+        const visited = spy.getVisitedPaths().map((p) => p.replace(/\\/g, "/"));
+        assert.ok(visited.some((p) => p.endsWith("/alpha")));
+        assert.equal(visited.some((p) => p.endsWith("/nested")), false);
       } finally {
         spy.restore();
       }

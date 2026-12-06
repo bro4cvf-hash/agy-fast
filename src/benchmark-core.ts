@@ -1502,6 +1502,7 @@ const CLI_CHECK_VALUE_FLAGS = new Set([
   "--output-mode",
   "--concurrency",
   "--timeout",
+  "--shell",
 ]);
 
 function inspectCliRunChecks(args: string[]): RunChecksInspection {
@@ -1626,11 +1627,13 @@ const CLI_SEARCH_VALUE_FLAGS = new Set([
   "-p",
   "--file-type",
   "--glob-filter",
+  "--exclude",
   "--output-mode",
   "--sort-by",
   "--context",
   "-C",
   "--max-results",
+  "--max-depth",
 ]);
 
 const CLI_EDIT_VALUE_FLAGS = new Set([

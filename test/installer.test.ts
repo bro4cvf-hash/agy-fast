@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
 
 const INSTALL_SCRIPT = path.resolve(process.cwd(), "scripts", "install.mjs");
 const INSTALL_SH = path.resolve(process.cwd(), "install.sh");
@@ -60,6 +61,7 @@ describe("installer", () => {
       "assets/logo.svg",
       "dist/mcp-server.mjs",
       "dist/session-start.mjs",
+      "dist/pre-tool-use.mjs",
       "dist/benchmark.mjs",
       "dist/updater.mjs",
       "scripts/install.mjs",
@@ -1146,6 +1148,10 @@ describe("installer", () => {
       );
       assert.match(subsetRulesOut, /`batch_search`/);
       assert.match(subsetRulesOut, /contextLines.*0\.\.10/);
+      assert.match(subsetRulesOut, />4 KB/);
+      assert.match(subsetRulesOut, /<=120s/);
+      assert.match(subsetRulesOut, />120s/);
+      assert.doesNotMatch(subsetRulesOut, />10 KB/);
       assert.match(subsetRulesOut, /150/);
       assert.match(subsetRulesOut, /--cli <search\|outline\|check>/);
       assert.doesNotMatch(subsetRulesOut, /`apply_edits`/);
@@ -1336,6 +1342,247 @@ describe("installer", () => {
     } finally {
       await fs.rm(hygHome, { recursive: true, force: true });
       await fs.rm(hygWs, { recursive: true, force: true });
+    }
+  });
+
+  it("displays bro4cvf-hash/agy-fast as default repoUrl in config", async () => {
+    const cfgHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-cfg-repo-"));
+    try {
+      const env = makeIsolatedEnv(cfgHome);
+      const out = execFileSync(process.execPath, [INSTALL_SCRIPT, "config"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.match(out, /repoUrl\s+: https:\/\/github\.com\/bro4cvf-hash\/agy-fast\.git/);
+    } finally {
+      await fs.rm(cfgHome, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks --bin-shim-dir in config.json so plain uninstall removes custom-dir shims selectively", async () => {
+    const shimHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-shim-track-"));
+    try {
+      const env = makeIsolatedEnv(shimHome);
+      const customBin = path.join(shimHome, "custom-bin");
+      const pluginA = path.join(shimHome, "plugin-a");
+      const pluginB = path.join(shimHome, "plugin-b");
+      const shimName = (base: string) => (process.platform === "win32" ? `${base}.cmd` : base);
+      const cliShim = path.join(customBin, shimName("agy-fast"));
+      const mcpShim = path.join(customBin, shimName("agy-fast-mcp"));
+      const cfgPath = path.join(shimHome, ".gemini", "cache", "agy-fast", "config.json");
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", pluginA, "--bin-shim-dir", customBin, "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.ok(await fs.lstat(cliShim));
+      assert.ok(await fs.lstat(mcpShim));
+
+      const cfgAfterInstall = JSON.parse(await fs.readFile(cfgPath, "utf8")) as {
+        binShimDirs?: string[];
+      };
+      assert.ok(
+        Array.isArray(cfgAfterInstall.binShimDirs) &&
+          cfgAfterInstall.binShimDirs.includes(path.resolve(customBin)),
+        "Expected config.json binShimDirs to record customBin",
+      );
+
+      // Doctor without --bin-shim-dir discovers recorded customBin shims
+      const docOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--target", pluginA, "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(docOut, /Bin shims\s+: OK /);
+
+      // Plain uninstall WITHOUT --bin-shim-dir removes shims in customBin and prunes binShimDirs
+      const uninstOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "uninstall", "--target", pluginA, "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(uninstOut, /Removed bin shim\(s\) from /);
+      await assert.rejects(fs.lstat(cliShim));
+      await assert.rejects(fs.lstat(mcpShim));
+
+      const cfgAfterUninstall = JSON.parse(await fs.readFile(cfgPath, "utf8")) as {
+        binShimDirs?: string[];
+      };
+      assert.equal(cfgAfterUninstall.binShimDirs, undefined);
+
+      // Re-install pluginA & pluginB sharing customBin: uninstalling pluginA keeps pluginB shims and binShimDirs
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", pluginA, "--bin-shim-dir", customBin, "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", pluginB, "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      await fs.unlink(mcpShim);
+      const pluginBMcpTarget = path.join(pluginB, "dist", "mcp-server.mjs");
+      if (process.platform === "win32") {
+        const { renderWindowsCmdShim } = await import(pathToFileURL(INSTALL_SCRIPT).href);
+        await fs.writeFile(mcpShim, renderWindowsCmdShim(pluginBMcpTarget), "utf8");
+      } else {
+        await fs.symlink(pluginBMcpTarget, mcpShim);
+      }
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "uninstall", "--target", pluginA, "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      await assert.rejects(fs.lstat(cliShim));
+      assert.ok(await fs.lstat(mcpShim));
+      const cfgWhileBRemains = JSON.parse(await fs.readFile(cfgPath, "utf8")) as {
+        binShimDirs?: string[];
+      };
+      assert.ok(cfgWhileBRemains.binShimDirs?.includes(path.resolve(customBin)));
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "uninstall", "--target", pluginB, "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      await assert.rejects(fs.lstat(mcpShim));
+      const cfgAfterB = JSON.parse(await fs.readFile(cfgPath, "utf8")) as {
+        binShimDirs?: string[];
+      };
+      assert.equal(cfgAfterB.binShimDirs, undefined);
+    } finally {
+      await fs.rm(shimHome, { recursive: true, force: true });
+    }
+  });
+
+  it("supports uninstall --purge to remove updater cache/state, hook state, and cache artifacts", async () => {
+    const purgeRoot = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-purge-"));
+    try {
+      const purgeHome = path.join(purgeRoot, "home");
+      const hookStateDir = path.join(purgeRoot, "hook-state");
+      const env = makeIsolatedEnv(purgeHome, {
+        AGY_FAST_HOOK_STATE_DIR: hookStateDir,
+      });
+      const pluginDir = path.join(purgeHome, ".gemini", "config", "plugins", "agy-fast");
+      const cacheDir = path.join(purgeHome, ".gemini", "cache", "agy-fast");
+      const spillDir = path.join(cacheDir, "spills");
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp", "--edits-format", "string"],
+        { env, encoding: "utf8" },
+      );
+      await fs.mkdir(spillDir, { recursive: true });
+      await fs.mkdir(hookStateDir, { recursive: true });
+      await fs.writeFile(path.join(cacheDir, "update-state.json"), '{"lastCheckAt":"2026-01-01T00:00:00Z"}\n', "utf8");
+      await fs.writeFile(path.join(spillDir, "spill-1-test-abc123.txt"), "cached spill\n", "utf8");
+      await fs.writeFile(path.join(hookStateDir, "state.json"), '{"stepIdx":1}\n', "utf8");
+
+      // Plain uninstall keeps updater cache and hook state
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "uninstall", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      await assert.rejects(fs.stat(pluginDir));
+      assert.ok(await fs.stat(cacheDir));
+      assert.ok(await fs.stat(hookStateDir));
+
+      // uninstall --purge removes remaining updater cache/state, spills, and hook state even after plugin dir is gone
+      const purgeAfterOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "uninstall", "--purge", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(purgeAfterOut, /Purged updater cache\/state:/);
+      assert.match(purgeAfterOut, /Purged hook state:/);
+      await assert.rejects(fs.stat(cacheDir));
+      await assert.rejects(fs.stat(hookStateDir));
+
+      // Re-install and run single-shot uninstall --purge
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      await fs.mkdir(hookStateDir, { recursive: true });
+      await fs.mkdir(cacheDir, { recursive: true });
+      await fs.writeFile(path.join(hookStateDir, "state.json"), '{"stepIdx":2}\n', "utf8");
+      await fs.writeFile(path.join(cacheDir, "update-state.json"), "{}\n", "utf8");
+
+      const oneShotOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "uninstall", "--purge", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(oneShotOut, /Removed agy-fast from /);
+      assert.match(oneShotOut, /Purged updater cache\/state:/);
+      assert.match(oneShotOut, /Purged hook state:/);
+      await assert.rejects(fs.stat(pluginDir));
+      await assert.rejects(fs.stat(cacheDir));
+      await assert.rejects(fs.stat(hookStateDir));
+
+      // --purge rejects non-uninstall commands
+      const badPurge = spawnSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor", "--purge"],
+        { env, encoding: "utf8" },
+      );
+      assert.notEqual(badPurge.status, 0);
+      assert.match(badPurge.stderr, /--purge is only supported with the 'uninstall' command/);
+    } finally {
+      await fs.rm(purgeRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("doctor validates hooks.json and smoke-tests PreToolUse hook", async () => {
+    const docHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-doc-hooks-"));
+    try {
+      const env = makeIsolatedEnv(docHome);
+      const pluginDir = path.join(docHome, ".gemini", "config", "plugins", "agy-fast");
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+
+      const okRes = spawnSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.equal(okRes.status, 0, okRes.stderr);
+      assert.match(okRes.stdout, /hooks\.json\s+: OK \(SessionStart, PreToolUse -> dist\/\*\.mjs\)/);
+      assert.match(okRes.stdout, /SessionStart: OK/);
+      assert.match(okRes.stdout, /PreToolUse\s+: OK \(\d+ms, decision=(?:allow|deny)\)/);
+
+      // 1. Invalid hooks.json (missing PreToolUse hook) fails doctor
+      const hooksPath = path.join(pluginDir, "hooks.json");
+      const origHooksRaw = await fs.readFile(hooksPath, "utf8");
+      const parsedHooks = JSON.parse(origHooksRaw) as Record<string, unknown>;
+      delete parsedHooks["agy-fast-enforce"];
+      await fs.writeFile(hooksPath, JSON.stringify(parsedHooks, null, 2), "utf8");
+      const missingPreToolRes = spawnSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.notEqual(missingPreToolRes.status, 0);
+      assert.match(missingPreToolRes.stdout, /hooks\.json\s+: FAILED \(missing PreToolUse command\)/);
+
+      // 2. Restore hooks.json; failing pre-tool-use.mjs exits non-zero -> fails doctor
+      await fs.writeFile(hooksPath, origHooksRaw, "utf8");
+      const preToolPath = path.join(pluginDir, "dist", "pre-tool-use.mjs");
+      await fs.writeFile(preToolPath, "process.exit(2);\n", "utf8");
+      const badPreToolRes = spawnSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.notEqual(badPreToolRes.status, 0);
+      assert.match(badPreToolRes.stdout, /PreToolUse\s+: FAILED /);
+    } finally {
+      await fs.rm(docHome, { recursive: true, force: true });
     }
   });
 });

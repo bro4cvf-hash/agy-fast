@@ -24,6 +24,18 @@ export const DEFAULT_IGNORE_DIRS = new Set([
   ".parcel-cache",
   ".expo",
   ".astro",
+  ".open-next",
+  ".output",
+  ".vite",
+  ".angular",
+  ".docusaurus",
+  ".serverless",
+  ".sst",
+  ".nyc_output",
+  "storybook-static",
+  "playwright-report",
+  "test-results",
+  "cdk.out",
   ".terraform",
   "coverage",
   "__pycache__",
@@ -306,13 +318,21 @@ export interface WalkOptions {
   maxDepth?: number;
   includeHidden?: boolean;
   ignoreDirs?: Set<string>;
+  includeDirs?: boolean;
+  onlyDirs?: boolean;
   fileFilter?: (relPosixPath: string) => boolean;
-  /** Optional directory predicate evaluated before reading a subdirectory; return false to prune its subtree. */
+  /** Optional directory predicate evaluated before reading a subdirectory; return false to prune its subtree (neither emitted nor descended). */
   dirFilter?: (relPosixDir: string, dirName: string) => boolean;
+  /** Optional predicate selecting whether a non-pruned directory is emitted when `includeDirs` or `onlyDirs` is enabled. */
+  dirEntryFilter?: (relPosixDir: string, dirName: string) => boolean;
+  /** Optional predicate controlling whether to descend into a non-pruned directory without suppressing emitting the directory itself. */
+  dirDescendFilter?: (relPosixDir: string, dirName: string) => boolean;
   /** Optional wall-clock soft budget in ms; stops cleanly and marks timedOut + truncated. */
   timeoutMs?: number;
   /** Optional cap on visited directories (readdir calls) to prevent runaway walks when few files match. */
   maxDirs?: number;
+  /** Optional early-stop predicate checked during traversal; marks `truncated` without `timedOut`/`dirsTruncated`. */
+  shouldStop?: () => boolean;
 }
 
 export interface WalkResult {
@@ -330,8 +350,13 @@ export async function walkFiles(
   const maxDepth = options.maxDepth ?? 32;
   const includeHidden = options.includeHidden ?? false;
   const ignoreDirs = options.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
+  const onlyDirs = options.onlyDirs ?? false;
+  const includeDirs = onlyDirs || (options.includeDirs ?? false);
   const fileFilter = options.fileFilter;
   const dirFilter = options.dirFilter;
+  const dirEntryFilter = options.dirEntryFilter;
+  const dirDescendFilter = options.dirDescendFilter;
+  const shouldStop = options.shouldStop;
   const timeoutMs =
     options.timeoutMs !== undefined &&
     Number.isFinite(options.timeoutMs) &&
@@ -371,6 +396,10 @@ export async function walkFiles(
   };
   const canStartRead = (): boolean => {
     if (truncated) return false;
+    if (shouldStop?.()) {
+      markTruncated();
+      return false;
+    }
     if (deadline !== null && Date.now() >= deadline) {
       timedOut = true;
       markTruncated();
@@ -461,15 +490,20 @@ export async function walkFiles(
     if (readRes.status !== "scanned") {
       return { status: readRes.status, localFiles: [], subdirs: [] };
     }
-    if (filesTruncated) {
+    if (filesTruncated || shouldStop?.()) {
+      if (shouldStop?.()) markTruncated();
       return { status: "stopped", localFiles: [], subdirs: [] };
     }
-    const entries = readRes.entries;
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
     const localFiles: string[] = [];
     const subdirs: Array<{ abs: string; rel: string }> = [];
-    for (const entry of entries) {
+    let stoppedEarly = false;
+    for (const entry of readRes.entries) {
+      if (filesTruncated || shouldStop?.()) {
+        markTruncated();
+        stoppedEarly = true;
+        break;
+      }
       const name = entry.name;
       if (!includeHidden && name.startsWith(".")) {
         if (!(entry.isDirectory() && name === ".agents")) {
@@ -480,13 +514,24 @@ export async function walkFiles(
       if (entry.isDirectory()) {
         if (ignoreDirs.has(name)) continue;
         if (dirFilter && !dirFilter(relPosix, name)) continue;
-        subdirs.push({ abs: path.join(dir, name), rel: relPosix });
-      } else if (entry.isFile()) {
+        if (includeDirs && (!dirEntryFilter || dirEntryFilter(relPosix, name))) {
+          localFiles.push(`${relPosix}/`);
+        }
+        if (!dirDescendFilter || dirDescendFilter(relPosix, name)) {
+          subdirs.push({ abs: path.join(dir, name), rel: relPosix });
+        }
+      } else if (entry.isFile() && !onlyDirs) {
         if (fileFilter && !fileFilter(relPosix)) continue;
         localFiles.push(relPosix);
       }
     }
-    return { status: "scanned", localFiles, subdirs };
+    if (localFiles.length > 1) {
+      localFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    }
+    if (subdirs.length > 1 && !stoppedEarly) {
+      subdirs.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+    }
+    return { status: "scanned", localFiles, subdirs: stoppedEarly ? [] : subdirs };
   };
 
   // Prefetch sibling directories concurrently in bounded batches while emitting
@@ -535,6 +580,11 @@ export async function walkFiles(
         return false;
       }
       files.push(relPosix);
+    }
+
+    if (shouldStop?.()) {
+      markTruncated();
+      return false;
     }
 
     if (depth >= maxDepth || res.subdirs.length === 0) return true;

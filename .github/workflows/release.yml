@@ -99,11 +99,11 @@ jobs:
               "assets/logo.svg",
               "dist/benchmark.mjs",
               "dist/mcp-server.mjs",
+              "dist/pre-tool-use.mjs",
               "dist/session-start.mjs",
               "dist/updater.mjs",
               "hooks.json",
               "mcp_config.json",
-              "package.json",
               "plugin.json",
               "rules/AGENTS.md",
               "scripts/install.mjs",
@@ -126,9 +126,10 @@ jobs:
         with:
           subject-path: |
             /tmp/SHA256SUMS.txt
-            dist/mcp-server.mjs
-            dist/session-start.mjs
             dist/benchmark.mjs
+            dist/mcp-server.mjs
+            dist/pre-tool-use.mjs
+            dist/session-start.mjs
             dist/updater.mjs
             scripts/install.mjs
 

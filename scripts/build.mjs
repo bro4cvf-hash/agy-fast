@@ -20,9 +20,9 @@ const entrypoints = [
     banner: "// agy-fast SessionStart Hook (bundled zero-dependency ESM)\n",
   },
   {
-    in: path.join(rootDir, "src", "session-stop.ts"),
-    out: path.join(distDir, "session-stop.mjs"),
-    banner: "// agy-fast Stop Hook (bundled zero-dependency ESM)\n",
+    in: path.join(rootDir, "src", "pre-tool-use.ts"),
+    out: path.join(distDir, "pre-tool-use.mjs"),
+    banner: "// agy-fast PreToolUse Hook (bundled zero-dependency ESM)\n",
   },
   {
     in: path.join(rootDir, "src", "benchmark.ts"),
@@ -40,23 +40,28 @@ const entrypoints = [
 
 await fs.mkdir(distDir, { recursive: true });
 
-for (const entry of entrypoints) {
-  await build({
-    entryPoints: [entry.in],
-    outfile: entry.out,
-    bundle: true,
-    platform: "node",
-    target: "node20",
-    format: "esm",
-    minify: false,
-    sourcemap: false,
-    legalComments: "none",
-    banner: { js: entry.banner },
-  });
-  if (entry.executable && process.platform !== "win32") {
-    await fs.chmod(entry.out, 0o755);
-  }
-  const stat = await fs.stat(entry.out);
-  const rel = path.relative(rootDir, entry.out);
-  console.log(`Built ${rel} (${(stat.size / 1024).toFixed(1)} KB)`);
+const results = await Promise.all(
+  entrypoints.map(async (entry) => {
+    await build({
+      entryPoints: [entry.in],
+      outfile: entry.out,
+      bundle: true,
+      platform: "node",
+      target: "node20",
+      format: "esm",
+      minify: false,
+      sourcemap: false,
+      legalComments: "none",
+      banner: { js: entry.banner },
+    });
+    if (entry.executable && process.platform !== "win32") {
+      await fs.chmod(entry.out, 0o755);
+    }
+    const stat = await fs.stat(entry.out);
+    const rel = path.relative(rootDir, entry.out);
+    return `Built ${rel} (${(stat.size / 1024).toFixed(1)} KB)`;
+  }),
+);
+for (const line of results) {
+  console.log(line);
 }

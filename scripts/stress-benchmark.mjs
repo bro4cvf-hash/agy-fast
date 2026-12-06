@@ -36,6 +36,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const MCP_SERVER = path.join(REPO_ROOT, "dist", "mcp-server.mjs");
 const SESSION_START = path.join(REPO_ROOT, "dist", "session-start.mjs");
+const PRE_TOOL_USE = path.join(REPO_ROOT, "dist", "pre-tool-use.mjs");
 const INLINE_MAX_BYTES = 8_800;
 
 const argvList = process.argv.slice(2);
@@ -260,9 +261,40 @@ class McpTestClient {
 }
 
 function getProcessRssMb(pid) {
-  if (!pid || process.platform === "win32") return null;
+  const pidNum = Number(pid);
+  if (!Number.isInteger(pidNum) || pidNum <= 0) return null;
+  if (process.platform === "win32") {
+    try {
+      const out = execFileSync(
+        "tasklist",
+        ["/FI", `PID eq ${pidNum}`, "/FO", "CSV", "/NH"],
+        { encoding: "utf8", windowsHide: true, timeout: 3000 },
+      ).trim();
+      const match = /"([^"]+)"\s*$/.exec(out);
+      const digits = match?.[1]?.replace(/[^\d]/g, "") ?? "";
+      if (digits.length > 0) {
+        const kb = Number(digits);
+        if (Number.isFinite(kb) && kb > 0) {
+          return +(kb / 1024).toFixed(1);
+        }
+      }
+    } catch {
+      // Fall through to PowerShell WorkingSet64 query
+    }
+    try {
+      const psOut = execFileSync(
+        "powershell",
+        ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pidNum}).WorkingSet64`],
+        { encoding: "utf8", windowsHide: true, timeout: 5000 },
+      ).trim();
+      const bytes = Number(psOut);
+      return Number.isFinite(bytes) && bytes > 0 ? +(bytes / (1024 * 1024)).toFixed(1) : null;
+    } catch {
+      return null;
+    }
+  }
   try {
-    const out = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    const out = execFileSync("ps", ["-o", "rss=", "-p", String(pidNum)], { encoding: "utf8" }).trim();
     const kb = Number(out);
     return Number.isFinite(kb) ? +(kb / 1024).toFixed(1) : null;
   } catch {
@@ -501,9 +533,41 @@ async function runScenario1BatchSearch(client, nodeFallbackClient, monoDir) {
   assert.equal(strRes.isError, false);
   assert.match(strRes.text, /Actor_1008/);
 
+  // 1f. Large-tree full-monorepo batch_search (glob via rg --files + text + regex across full tree)
+  const largeTreeQueries = [
+    { type: "glob", pattern: "**/*.ts", maxResults: 100 },
+    { type: "glob", pattern: "**/*.{py,go,rs,java}", sortBy: "mtime", maxResults: 80 },
+    { type: "glob", pattern: "**/*", exclude: ["**/*.md", "**/*.json"], maxDepth: 6, maxResults: 100 },
+    { type: "text", pattern: "HOT_STRESS_TOKEN", outputMode: "files_with_matches", maxResults: 100 },
+    { type: "regex", pattern: "WorkerService_\\d+|BillingService_\\d+", outputMode: "count", maxResults: 80 },
+  ];
+  const largeTreeTimes = [];
+  for (let i = 0; i < 5; i++) {
+    const ltRes = await client.callTool("batch_search", { cwd: monoDir, queries: largeTreeQueries });
+    assert.equal(ltRes.isError, false);
+    assertInlineSafe(ltRes.text, `S1-large-tree-run${i}`);
+    assert.match(ltRes.text, /## Query 1 /);
+    assert.match(ltRes.text, /## Query 5 /);
+    assert.doesNotMatch(ltRes.text, /fake-huge-pkg/, "node_modules leaked in large-tree search!");
+    largeTreeTimes.push(ltRes.ms);
+  }
+  const nodeFallbackLargeTree = await nodeFallbackClient.callTool("batch_search", {
+    cwd: monoDir,
+    queries: [
+      { type: "glob", pattern: "**/*.ts", maxResults: 100 },
+      { type: "text", pattern: "HOT_STRESS_TOKEN", outputMode: "files_with_matches", maxResults: 50 },
+      { type: "regex", pattern: "WorkerService_\\d+", outputMode: "count", maxResults: 50 },
+    ],
+  });
+  assert.equal(nodeFallbackLargeTree.isError, false);
+  assertInlineSafe(nodeFallbackLargeTree.text, "S1-large-tree-node");
+  assert.doesNotMatch(nodeFallbackLargeTree.text, /fake-huge-pkg/);
+
   return {
     files: FILE_COUNT + NOISE_COUNT,
     rgBatch20Ms: stats(rgTimes),
+    largeTreeMs: stats(largeTreeTimes),
+    nodeFallbackLargeTreeMs: nodeFallbackLargeTree.ms,
     serial20LocalMs: serialLocalMs,
     localSpeedupX: +(serialLocalMs / Math.max(1, rgP50)).toFixed(2),
     estWithRemoteCheckSec: {
@@ -633,7 +697,7 @@ async function runScenario2ReadSlices(client, workDir) {
   });
   assert.equal(slice30Res.isError, false);
   const slice30Bytes = assertInlineSafe(slice30Res.text, "S2-slice30");
-  assert.match(slice30Res.text, /use parallel read_file/);
+  assert.match(slice30Res.text, /use parallel (?:read_file|file-read calls)/);
 
   const badOut = await client.callTool("read_slices", {
     cwd: dir,
@@ -1366,7 +1430,130 @@ async function runScenario11AllLanguagesAndEmoji(client, workDir) {
 }
 
 // ---------------------------------------------------------------------------
-// Optional Scenario 12: Real-Repository Live Read-Only Benchmark (--real-repo=<path>)
+// Scenario 12: PreToolUse Hook Latency (Fast-Path vs Blocked Serial/Parallel)
+// ---------------------------------------------------------------------------
+
+async function runScenario12PreToolUse(monoDir, workDir) {
+  const dir = path.join(workDir, "s12-pretool");
+  const stateDir = path.join(dir, "state");
+  await fs.mkdir(stateDir, { recursive: true });
+
+  const pretoolTranscript = path.join(dir, "transcript.jsonl");
+  const mod0 = path.join(monoDir, "packages", "api", "src", "routes", "mod_0000.ts");
+  const mod1 = path.join(monoDir, "packages", "api", "src", "routes", "mod_0001.ts");
+  await fs.writeFile(
+    pretoolTranscript,
+    [
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "edit two files" }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ id: "tc1", name: "edit_file", args: { Path: mod0 } }],
+      }),
+      JSON.stringify({ step_index: 3, type: "GENERIC", tool_call_id: "tc1", content: "ok" }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+
+  const hookEnv = { ...process.env, AGY_FAST_HOOK_STATE_DIR: stateDir };
+  delete hookEnv.AGY_FAST_TOOLS;
+  delete hookEnv.AGY_FAST_ENFORCE;
+
+  const invokeHook = (payload) => {
+    const t0 = performance.now();
+    const out = execFileSync(process.execPath, [PRE_TOOL_USE], {
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      env: hookEnv,
+      timeout: 5000,
+    });
+    const ms = +(performance.now() - t0).toFixed(2);
+    return { parsed: JSON.parse(out.trim()), ms };
+  };
+
+  const fastPathTimes = [];
+  const singleAllowTimes = [];
+  const blockedParallelEditTimes = [];
+  const blockedParallelCmdTimes = [];
+  const blockedSerialEditTimes = [];
+
+  for (let i = 0; i < 8; i++) {
+    // 1. Fast-path: already using agy-fast or non-guarded tool
+    const fast = invokeHook({
+      cwd: monoDir,
+      conversationId: `pt-fast-${i}`,
+      stepIdx: 1,
+      toolCall: { name: "mcp_agy-fast_fast_batch_search", args: { queries: [] } },
+    });
+    assert.equal(fast.parsed.decision, "allow");
+    fastPathTimes.push(fast.ms);
+
+    // 2. Parallel edit_file: first allowed, second in same stepIdx denied
+    const convParallelEdit = `pt-pe-${i}`;
+    const firstEdit = invokeHook({
+      cwd: monoDir,
+      conversationId: convParallelEdit,
+      stepIdx: 10 + i,
+      toolCall: { name: "edit_file", args: { Path: mod0 } },
+    });
+    assert.equal(firstEdit.parsed.decision, "allow");
+    singleAllowTimes.push(firstEdit.ms);
+
+    const secondEdit = invokeHook({
+      cwd: monoDir,
+      conversationId: convParallelEdit,
+      stepIdx: 10 + i,
+      toolCall: { name: "edit_file", args: { Path: mod1 } },
+    });
+    assert.equal(secondEdit.parsed.decision, "deny");
+    assert.match(secondEdit.parsed.reason, /apply_edits/);
+    blockedParallelEditTimes.push(secondEdit.ms);
+
+    // 3. Parallel run_command: first allowed, second in same stepIdx denied
+    const convParallelCmd = `pt-pc-${i}`;
+    const firstCmd = invokeHook({
+      cwd: monoDir,
+      conversationId: convParallelCmd,
+      stepIdx: 20 + i,
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } },
+    });
+    assert.equal(firstCmd.parsed.decision, "allow");
+
+    const secondCmd = invokeHook({
+      cwd: monoDir,
+      conversationId: convParallelCmd,
+      stepIdx: 20 + i,
+      toolCall: { name: "run_command", args: { CommandLine: "npm run lint" } },
+    });
+    assert.equal(secondCmd.parsed.decision, "deny");
+    assert.match(secondCmd.parsed.reason, /run_checks/);
+    blockedParallelCmdTimes.push(secondCmd.ms);
+
+    // 4. Serial edit_file streak from transcript: denied
+    const serialEdit = invokeHook({
+      cwd: monoDir,
+      conversationId: `pt-se-${i}`,
+      transcriptPath: pretoolTranscript,
+      stepIdx: 4 + i,
+      toolCall: { name: "edit_file", args: { Path: mod1 } },
+    });
+    assert.equal(serialEdit.parsed.decision, "deny");
+    assert.match(serialEdit.parsed.reason, /apply_edits/);
+    blockedSerialEditTimes.push(serialEdit.ms);
+  }
+
+  return {
+    runsPerMode: fastPathTimes.length,
+    fastPathMs: stats(fastPathTimes),
+    singleAllowMs: stats(singleAllowTimes),
+    blockedParallelEditMs: stats(blockedParallelEditTimes),
+    blockedParallelCmdMs: stats(blockedParallelCmdTimes),
+    blockedSerialEditMs: stats(blockedSerialEditTimes),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Optional Scenario 13: Real-Repository Live Read-Only Benchmark (--real-repo=<path>)
 // ---------------------------------------------------------------------------
 
 async function runScenario12RealRepo(client, repoPath) {
@@ -1454,8 +1641,9 @@ async function main() {
     report.scenarios.s9_disk_rollback_and_10k_file = await runScenario9DiskRollbackAndLargeEdit(client, workDir);
     report.scenarios.s10_git_security_redteam = await runScenario10GitSecurity(client, monoDir);
     report.scenarios.s11_all_languages_and_emoji = await runScenario11AllLanguagesAndEmoji(client, workDir);
+    report.scenarios.s12_pre_tool_use_hook = await runScenario12PreToolUse(monoDir, workDir);
     if (REAL_REPO_ARG) {
-      report.scenarios.s12_real_repo = await runScenario12RealRepo(client, REAL_REPO_ARG);
+      report.scenarios.s13_real_repo = await runScenario12RealRepo(client, REAL_REPO_ARG);
     }
     report.totalElapsedSec = +((performance.now() - totalStart) / 1000).toFixed(2);
 
@@ -1473,7 +1661,8 @@ async function main() {
       const s9 = report.scenarios.s9_disk_rollback_and_10k_file;
       const s10 = report.scenarios.s10_git_security_redteam;
       const s11 = report.scenarios.s11_all_languages_and_emoji;
-      const s12 = report.scenarios.s12_real_repo;
+      const s12 = report.scenarios.s12_pre_tool_use_hook;
+      const s13 = report.scenarios.s13_real_repo;
 
       console.log(`# agy-fast Stress Benchmark (${report.scale}, ${report.platform}, Node ${report.nodeVersion})`);
       console.log(`Fixture: ${s1.files} files (${FILE_COUNT} source + ${NOISE_COUNT} node_modules noise) built in ${setupMs}ms\n`);
@@ -1481,6 +1670,7 @@ async function main() {
       console.log("| :--- | :--- | :---: |");
       console.log(`| S1: batch_search 20-query monorepo (rg) | P50=${s1.rgBatch20Ms.p50}ms, P95=${s1.rgBatch20Ms.p95}ms vs serial ${s1.serial20LocalMs}ms (${s1.localSpeedupX}x local; ~${s1.estWithRemoteCheckSec.batch1}s vs ~${s1.estWithRemoteCheckSec.serial20}s w/ 1.8s check); flood=${s1.floodMaxBytes}B | PASS |`);
       console.log(`| S1b: batch_search Node fallback (no rg) | 3 mixed queries (incl. multiline+fuzzy) in ${s1.nodeFallback3qMs}ms, 0 noise leak | PASS |`);
+      console.log(`| S1c: batch_search large-tree (glob rg --files + text/regex) | 5 full-tree queries P50=${s1.largeTreeMs.p50}ms, P95=${s1.largeTreeMs.p95}ms; Node fallback 3q=${s1.nodeFallbackLargeTreeMs}ms | PASS |`);
       console.log(`| S2: read_slices 5x5000L + 40 dense + ReDoS | 5 huge=${s2.huge5Files24kLinesMs}ms (${s2.huge5Bytes}B); 40 dense=${s2.dense40FilesMs}ms (${s2.dense40Bytes}B); ReDoS=${s2.pathologicalReDoSMs}ms; 30 slices=${s2.slice30FilesMs}ms (${s2.slice30Bytes}B) | PASS |`);
       console.log(`| S3: apply_edits 50-file atomic/rollback/corrupt | 50 files/250 hunks=${s3.atomic50Files250HunksMs}ms (${s3.atomic50Bytes}B); rollback=${s3.rollback50Ms}ms; bestEffort 40/50=${s3.bestEffort40Pass10FailMs}ms (${s3.bestEffortBytes}B); 2MB verify=${s3.verify2MbBytes}B; corrupt=${s3.corruptMatrixCircuitBroken} | PASS |`);
       console.log(`| S4: run_checks 12-way + 5MB flood + kill | 12x250ms=${s4.concurrent12x250msWallMs}ms (${s4.speedupVsSerial3000msX}x); 5MB compact=${s4.flood5MbCompactMs}ms (${s4.flood5MbCompactBytes}B); full=${s4.flood5MbFullBytes}B; timeout=${s4.timeoutWithKillMs}ms, grandchildReaped=${s4.grandchildReaped} | PASS |`);
@@ -1491,10 +1681,11 @@ async function main() {
       console.log(`| S9: Phase-2 disk rollback + 10k-line edit | 10k-line 3-hunk=${s9.edit10kLineMs}ms; overlapRejected=${s9.overlapRejected}; phase2DiskRollback=${s9.phase2DiskRollbackVerified} | PASS |`);
       console.log(`| S10: Read-only git red-team (20 attacks) | blocked=${s10.blocked}/${s10.hostilePayloadsTested} in ${s10.wallMs}ms, zeroSideEffects=${s10.zeroSideEffects} | PASS |`);
       console.log(`| S11: All 14 file formats + 4-byte emoji truncation | 14 formats=${s11.allOutlineMs}ms (${s11.allOutlineBytes}B); 5 tight emoji budgets 0 lone surrogates | PASS |`);
-      if (s12) {
-        console.log(`| S12: Real repo live benchmark (${s12.repo}) | 5-query batch_search=${s12.batchSearch5qMs}ms (${s12.batchSearchBytes}B); SessionStart=${s12.sessionStartMs}ms (${s12.sessionStartBytes}B) | PASS |`);
+      console.log(`| S12: PreToolUse hook (fast-path vs blocked) | fastPath P50=${s12.fastPathMs.p50}ms (P95=${s12.fastPathMs.p95}ms); parallelEditDeny P50=${s12.blockedParallelEditMs.p50}ms; parallelCmdDeny P50=${s12.blockedParallelCmdMs.p50}ms; serialEditDeny P50=${s12.blockedSerialEditMs.p50}ms | PASS |`);
+      if (s13) {
+        console.log(`| S13: Real repo live benchmark (${s13.repo}) | 5-query batch_search=${s13.batchSearch5qMs}ms (${s13.batchSearchBytes}B); SessionStart=${s13.sessionStartMs}ms (${s13.sessionStartBytes}B) | PASS |`);
       }
-      const totalCount = s12 ? 12 : 11;
+      const totalCount = s13 ? 13 : 12;
       console.log(`\nAll ${totalCount} stress scenarios PASSED in ${report.totalElapsedSec}s (every inline response <= ${INLINE_MAX_BYTES} UTF-8 bytes, 0 lone surrogates).`);
     }
   } finally {

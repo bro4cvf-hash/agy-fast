@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
 
-export const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
-export const DEFAULT_GITHUB_SLUG = "INK-Q/agy-fast";
+export const DEFAULT_REPO_URL = "https://github.com/bro4cvf-hash/agy-fast.git";
+export const DEFAULT_GITHUB_SLUG = "bro4cvf-hash/agy-fast";
 export const DEFAULT_CHECK_INTERVAL_HOURS = 4;
 export const LOCK_STALE_MS = 10 * 60 * 1000;
 
@@ -18,7 +18,7 @@ export const UPDATER_RUNTIME_FILES = [
   "assets/logo.svg",
   "dist/mcp-server.mjs",
   "dist/session-start.mjs",
-  "dist/session-stop.mjs",
+  "dist/pre-tool-use.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -168,6 +168,39 @@ export function getHomeDir(
   return env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
 }
 
+export function toComparePath(
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const normalized = path.resolve(targetPath);
+  return platform === "win32" || platform === "darwin"
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
+export async function canonicalizeExistingPath(targetPath: string): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  const tail: string[] = [];
+  let cur = resolved;
+  while (true) {
+    try {
+      const real = await fs.realpath(cur);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return resolved;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return resolved;
+      }
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 function canonicalizePathForStateKey(
   targetPath: string,
   platform: NodeJS.Platform = process.platform,
@@ -201,10 +234,14 @@ function canonicalizePathForStateKey(
       cur = parent;
     }
   }
-  const normalized = path.resolve(canonical);
-  return platform === "win32" || platform === "darwin"
-    ? normalized.toLowerCase()
-    : normalized;
+  return toComparePath(canonical, platform);
+}
+
+export async function getUpdaterStatePath(
+  targetDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  return getUpdaterPaths(env, targetDir).stateFile;
 }
 
 export function getUpdaterPaths(
@@ -1347,8 +1384,8 @@ export async function verifyStagedPlugin(stagingDir: string): Promise<{
           .filter(Boolean)
           .map((l) => JSON.parse(l) as { id?: number; result?: { tools?: Array<{ name?: string }> } });
         const listResp = lines.find((m) => m.id === 2);
-        const tools = listResp?.result?.tools?.map((t) => t.name) ?? [];
-        resolve(tools.length >= 4);
+        const tools = Array.isArray(listResp?.result?.tools) ? listResp.result.tools : [];
+        resolve(EAGER_MCP_TOOLS.every((name) => tools.some((t) => t?.name === name)));
       } catch {
         resolve(false);
       }

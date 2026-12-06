@@ -6,27 +6,26 @@
   <img src="assets/logo.svg" alt="agy-fast logo" width="80" />
 </picture>
 
-# agy-fast
+# agy-fast <sub><sup>(`bro4cvf-hash` フォーク)</sup></sub>
 
-**Google Antigravity 向けレイテンシ／トークンクォータ／ツール呼び出し高速化プラグイン**
+**[`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast) 拡張フォーク — Google Antigravity 向けレイテンシ／トークンクォータ／ツール呼び出し高速化プラグイン**
 
-[![Version](https://img.shields.io/github/v/tag/INK-Q/agy-fast?label=version&sort=semver&style=flat-square&color=38BDF8&labelColor=0F172A)](CHANGELOG.md)
-[![npm](https://img.shields.io/npm/v/agy-fast?style=flat-square&logo=npm&logoColor=white&color=CB3837&labelColor=0F172A)](https://www.npmjs.com/package/agy-fast)
-[![GitHub Stars](https://img.shields.io/github/stars/INK-Q/agy-fast?style=flat-square&color=FACC15&labelColor=0F172A)](https://github.com/INK-Q/agy-fast/stargazers)
+[![Upstream](https://img.shields.io/badge/fork%20of-INK--Q%2Fagy--fast-38BDF8?style=flat-square&labelColor=0F172A)](https://github.com/INK-Q/agy-fast)
+[![Base Version](https://img.shields.io/badge/base-v0.3.4-38BDF8?style=flat-square&labelColor=0F172A)](CHANGELOG.md)
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-22C55E?style=flat-square&logo=node.js&logoColor=white&labelColor=0F172A)](#クイックスタート)
 [![Runtime Dependencies: 0](https://img.shields.io/badge/runtime%20deps-0-38BDF8?style=flat-square&labelColor=0F172A)](#仕組み)
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-64748B?style=flat-square&labelColor=0F172A)](#クイックスタート)
 [![MIT License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square&labelColor=0F172A)](LICENSE)
-[![Glama MCP Server](https://glama.ai/mcp/servers/INK-Q/agy-fast/badges/score.svg)](https://glama.ai/mcp/servers/INK-Q/agy-fast)
-[![HOL Guard Verified](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dink-q%252Fagy-fast%26metric%3Dscore&style=flat-square&labelColor=0F172A)](https://hol.org/registry/plugins/ink-q%2Fagy-fast?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=ink-q%2Fagy-fast&ref=plugin-author-5dc88d78)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · 日本語 · [クイックスタート](#クイックスタート) · [ベンチマーク](#実環境ベンチマーク) · [MCPツール](#5つのmcpツール) · [分析レポート](docs/ANALYSIS_REPORT.md) · [安全性レビュー分析](docs/SAFETY_MONITOR_ANALYSIS.md) · [更新履歴](CHANGELOG.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · 日本語 · [このフォークの新機能](#このフォークの新機能) · [クイックスタート](#クイックスタート) · [ベンチマーク](#実環境ベンチマーク) · [MCPツール](#5つのmcpツール) · [分析レポート](docs/ANALYSIS_REPORT.md) · [安全性レビュー分析](docs/SAFETY_MONITOR_ANALYSIS.md) · [更新履歴](CHANGELOG.md)
 
 </div>
 
 <br />
 
-**`agy-fast`** は、**Google Antigravity**（CLI `agy`、Desktop 2.0、IDE）向けの、依存関係ゼロでポリシーに準拠したローカル [MCP](https://modelcontextprotocol.io/) プラグインです。高頻度の検索、多言語シンボルアウトライン、アトミックな複数ファイル編集、ビルド／テストチェックを、バッチ化されたローカル呼び出しに集約し、さらにセッションごとに1回、50 ms 未満のワークスペーススナップショットを注入することで、エージェントの実時間レイテンシ、課金対象のトークンクォータ、アップロードトラフィックを削減します。クライアントバイナリへのパッチや、Antigravity に組み込まれた安全性評価のバイパスは行いません。
+このリポジトリは [**`INK-Q/agy-fast`**](https://github.com/INK-Q/agy-fast)（`v0.3.4` ベース）のアクティブな拡張フォークです。**`agy-fast`** は、**Google Antigravity**（CLI `agy`、Desktop 2.0、IDE）向けの、依存関係ゼロでポリシーに準拠したローカル [MCP](https://modelcontextprotocol.io/) プラグインです。高頻度の検索、多言語シンボルアウトライン、アトミックな複数ファイル編集、ビルド／テストチェックを、バッチ化されたローカル呼び出しに集約し、さらにセッションごとに1回、50 ms 未満のワークスペーススナップショットを注入することで、エージェントの実時間レイテンシ、課金対象のトークンクォータ、アップロードトラフィックを削減します。クライアントバイナリへのパッチや、Antigravity に組み込まれた安全性評価のバイパスは行いません。
+
+アップストリームの `INK-Q/agy-fast` に加え、このフォークでは**`PreToolUse` バッチ強制ガード**、**Windows PowerShell 自動ルーティングと `-EncodedCommand`**、**`batch_search` の `exclude`/`maxDepth`/`noIgnore`/ディレクトリ制御**、**複数ターゲットからの `cwd` 推論**、および**より厳密なルーティングルール**を追加しています。
 
 | LLM ターン数 / 10 アクション | 推定課金クォータ | ツール戻り値のアップロード | スピル＆クライアントへの介入 |
 | :---: | :---: | :---: | :---: |
@@ -36,31 +35,47 @@
   <img src="assets/demo-before-after.gif" alt="agy-fast 導入前後の複数ファイルワークフロー比較：6 ターン（48.2 秒）が 2 ターン（14.1 秒）に短縮され、ディスクスピルは 0" width="100%" />
 </p>
 
+## このフォークの新機能
+
+| 領域 | アップストリーム [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast) に対する強化点 |
+| :--- | :--- |
+| **事前バッチ強制ガード（`PreToolUse` フック）** | [`dist/pre-tool-use.mjs`](dist/pre-tool-use.mjs)（[`hooks.json`](hooks.json) で `edit_file\|write_file\|run_command\|swarm` に一致する `PreToolUse` フック）を追加し、`apply_edits` や `run_checks` へ統合可能な直列・並列の `edit_file`/`write_file` や並列 `run_command` をブロックします（アーティファクト、`Append: true`、大容量単独書き込み、非バッチ／デーモンコマンドは除外。`AGY_FAST_ENFORCE=0` で無効化可）。 |
+| **強化された `batch_search`** | `maxDepth`（`1..32`、CLI `--max-depth`）、`noIgnore`（CLI `--no-ignore`。明示指定されない限り `.git`/`node_modules` 等の高ノイズディレクトリは引き続き除外）、`exclude` glob 配列（CLI `--exclude`）、6並列の上限付きワーカープール、適応型デフォルト件数上限、および明示指定された 2 MiB 超ファイルのスキップ警告を追加。 |
+| **Windows PowerShell ルーティング & `run_checks` タイムアウト** | `shell` 指定（`auto` \| `powershell` \| `pwsh` \| `cmd`、CLI `--shell`）を追加。Windows の `auto` モードでは `.ps1`、PowerShell コマンドレット／エイリアス、複数行スクリプト、先頭の `&` 呼び出し演算子を UTF-8 `-EncodedCommand`（`-NoLogo -NoProfile -NonInteractive`）で自動実行しつつ、標準バイナリ向けの不要な `powershell -Command "..."` ラッパーを自動解除します。デフォルト `timeoutSec` を `120` 秒（共有予算 `150` 秒内）に引き上げ、タイムアウト時は `run_command` への誘導を出力。 |
+| **高度な `apply_edits` 診断と `cwd` 推論** | 最も近いアンカー行のヒントやインデント／タブ不一致の診断精度を向上。MCP ホストが `roots/list` を提供しない場合でも、全ターゲットが完全な絶対パスであれば共通の親ディレクトリを `cwd` として自動推論。 |
+
 ## クイックスタート
 
 **要件：** **Node.js >= 20**（`npm install` は不要 — ビルド済み・非圧縮・依存関係ゼロの ESM バンドルが `dist/` に含まれています）。任意：コード検索を高速化する [`ripgrep` (`rg`)](https://github.com/BurntSushi/ripgrep)（無い場合は自動的に純粋な Node.js 実装にフォールバックします）。
 
-### ワンコマンドインストール（推奨）
+### このフォークからのインストール（推奨）
 
-ランタイムファイルを `~/.gemini/config/plugins/agy-fast` にインストールし、`agy` がインストールされている場合は `agy plugin validate --strict` と `agy plugin enable agy-fast` を実行して、MCP サーバーと `SessionStart` フックの両方が生きていることを確認します：
+#### ローカルクローン（全 OS）
+```bash
+git clone https://github.com/bro4cvf-hash/agy-fast.git
+cd agy-fast
+node scripts/install.mjs install
+```
+
+> [!TIP]
+> **フォークを開発する場合：** `--link`（`node scripts/install.mjs install --link`）を渡すと、Antigravity がシンボリックリンク／ジャンクション経由でローカルクローンを直接読み込み、`npm run build` のたびに再コピーする手間を省けます。
+
+#### ワンコマンドリモートインストール（`AGY_FAST_REPO` をこのフォークに設定）
 
 **macOS / Linux:**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/INK-Q/agy-fast/main/install.sh | sh
+AGY_FAST_REPO=https://github.com/bro4cvf-hash/agy-fast.git \
+  sh -c "$(curl -fsSL https://raw.githubusercontent.com/bro4cvf-hash/agy-fast/main/install.sh)"
 ```
 
 **Windows (PowerShell):**
 ```powershell
-irm https://raw.githubusercontent.com/INK-Q/agy-fast/main/install.ps1 | iex
-```
-
-**任意の OS（npm / `npx` 経由）:**
-```bash
-npx -y agy-fast install
+$env:AGY_FAST_REPO = 'https://github.com/bro4cvf-hash/agy-fast.git'
+irm https://raw.githubusercontent.com/bro4cvf-hash/agy-fast/main/install.ps1 | iex
 ```
 
 > [!TIP]
-> **Desktop 2.0 / IDE での有効化：** Antigravity で **Customizations → Installed** を開き、`agy-fast` が有効になっていることを確認して、**新しいセッション**を開始すると `SessionStart` フックと MCP ツールが読み込まれます。
+> **Desktop 2.0 / IDE での有効化：** Antigravity で **Customizations → Installed** を開き、`agy-fast` が有効になっていることを確認して、**新しいセッション**を開始すると `SessionStart`/`PreToolUse` フックと MCP ツールが読み込まれます。
 >
 > **承認プロンプトなしで `agy` CLI を起動する（任意）：** `agy-fast` の MCP 呼び出しとツール権限をステップごとに確認されず自動承認するには、CLI を次のように起動します：
 >
@@ -71,42 +86,19 @@ npx -y agy-fast install
 > *（すべてのツール権限リクエストをプロンプトなしで自動承認する `agy` の公式フラグです。信頼できるリポジトリでのみ使用するか、`--sandbox` と併用してください。）*
 
 <details>
-<summary>その他のインストール方法（<code>npx</code> 経由のスタンドアロン MCP、ローカルクローン、直接 git clone、<code>agy</code> CLI、リポジトリ単位のチームインストール、Antigravity に頼む）</summary>
-
-#### スタンドアロンの純粋な MCP サーバー（標準 MCP ホスト全般）
-`agy-fast` は Antigravity を第一に設計されています（`SessionStart` フック、`rules/AGENTS.md`、自動アップデーターを含む完全なプラグイン）。標準的なサードパーティ MCP ホストでも、`npx` 経由で純粋な MCP stdio サーバーを直接マウントできます（ホスト固有のセットアップは不要）：
-
-```json
-{
-  "mcpServers": {
-    "agy-fast": {
-      "command": "npx",
-      "args": ["-y", "agy-fast", "mcp"]
-    }
-  }
-}
-```
-
-任意のフラグ：ツールの一部だけを公開するには `"--tools", "batch_search,quick_outline,run_checks"` を渡し、厳格な JSON Schema サブセットホスト向けには `"--schema-compat=minimal"` を渡します。ホストに依存しないルーティングルールを表示するには `npx -y agy-fast mcp-config --rules` を実行します。
-
-#### ローカルクローン（全 OS）
-```bash
-git clone https://github.com/INK-Q/agy-fast.git
-cd agy-fast
-node scripts/install.mjs install
-```
+<summary>その他のインストール方法（プラグインディレクトリへの直接クローン、<code>agy</code> CLI、リポジトリ単位のチームインストール、スタンドアロン MCP サーバー、Antigravity に頼む）</summary>
 
 #### Antigravity プラグインディレクトリへの直接クローン（スクリプト不要）
 Antigravity は `~/.gemini/config/plugins/` に置かれたプラグインを自動的に検出します：
 
 ```bash
 # macOS / Linux
-git clone https://github.com/INK-Q/agy-fast.git ~/.gemini/config/plugins/agy-fast
+git clone https://github.com/bro4cvf-hash/agy-fast.git ~/.gemini/config/plugins/agy-fast
 ```
 
 ```powershell
 # Windows (PowerShell)
-git clone https://github.com/INK-Q/agy-fast.git "$env:USERPROFILE\.gemini\config\plugins\agy-fast"
+git clone https://github.com/bro4cvf-hash/agy-fast.git "$env:USERPROFILE\.gemini\config\plugins\agy-fast"
 ```
 
 #### Antigravity 純正 CLI（`agy`）
@@ -121,10 +113,31 @@ agy plugin enable agy-fast
 node scripts/install.mjs install --project /path/to/your-repo
 ```
 
+#### スタンドアロンの純粋な MCP サーバー（標準 MCP ホスト全般）
+サードパーティ製 MCP ホスト（Codex、Claude Code など）では、ローカルクローンからこのフォークの MCP stdio サーバーを直接マウントできます：
+
+```json
+{
+  "mcpServers": {
+    "agy-fast": {
+      "command": "node",
+      "args": ["/path/to/agy-fast/dist/mcp-server.mjs"]
+    }
+  }
+}
+```
+
+またはローカルクローンから設定とホスト非依存のルーティングルールを生成します：
+```bash
+node scripts/install.mjs mcp-config --rules
+```
+
+任意フラグ：`--tools batch_search,quick_outline,run_checks`（一部ツールのみ公開）や `--schema-compat=minimal`（厳格な JSON Schema ホスト向け）。
+
 #### Antigravity に直接頼む
 このプロンプトを Antigravity に貼り付けてください：
 ```text
-Clone https://github.com/INK-Q/agy-fast.git to ~/.gemini/config/plugins/agy-fast, run `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs doctor`, and enable the agy-fast plugin.
+Clone https://github.com/bro4cvf-hash/agy-fast.git to ~/.gemini/config/plugins/agy-fast, run `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs doctor`, and enable the agy-fast plugin.
 ```
 
 </details>
@@ -159,6 +172,7 @@ Clone https://github.com/INK-Q/agy-fast.git to ~/.gemini/config/plugins/agy-fast
 | **プラグインマニフェスト** | [`plugin.json`](plugin.json) | 標準の Antigravity マニフェスト。`agy plugin validate --strict` を通過 |
 | **ローカル Stdio MCP サーバー** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | `agy-fast_fast` の下で、eager に読み込まれる5つの複合ツール（`"eager": true`）を公開する永続的なローカルプロセス |
 | **起動スナップショットフック** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | `SessionStart` 時に1回だけ実行（`~35–50 ms`、`250 ms` のスキャンサーキットブレーカー＋OS／ホームディレクトリのスキップリスト）し、`≤1.5 KB` のワークスペーススナップショットを出力 |
+| **事前バッチ強制フック** | [`hooks.json`](hooks.json) → [`dist/pre-tool-use.mjs`](dist/pre-tool-use.mjs) | フォーク追加：`edit_file\|write_file\|run_command\|swarm` を監視する `PreToolUse` ガードで、`apply_edits` / `run_checks` へのバッチ化を強制（エラー時はフェイルオープン） |
 | **ルーティング＆衛生ルール** | [`rules/AGENTS.md`](rules/AGENTS.md) | スキーマをインライン化したコンパクトな（`~6.3 KB`）ルーティングガイド（ユーザー所有の `rules/AGENTS.local.md` に対応。`trigger: always_on` フロントマター付きで、更新後も保持される） |
 | **バックグラウンド更新チェッカー** | [`dist/updater.mjs`](dist/updater.mjs) | デタッチされた4時間ごとのリリースチェッカー（デフォルトは **`notify` のみ**。ステージングされた MCP スモーク検証付きの任意オプトイン `auto` も可） |
 | **オフライン ベンチマーク CLI** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | ローカルの `transcript.jsonl` アナライザーと導入前後の A/B 比較ツール |
@@ -244,12 +258,12 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 > [!NOTE]
 > **Antigravity の eager 読み込み：** Antigravity は第一級のプラグイン対象です — `agy-fast` はそのために `hooks.json` フック、`rules/AGENTS.md` ルール、インストーラー、ゼロレイテンシの自動アップデーターを同梱しています。eager 読み込みでは、ホストがすべての `mcp_agy-fast_fast_*` 呼び出しに必須の `toolSummary` 引数を注入します（[`rules/AGENTS.md` の Rule 1](rules/AGENTS.md) を参照）。この注入は Antigravity の eager 読み込みの挙動であり、遅延読み込みの `call_mcp_tool` 呼び出しやスタンドアロンの MCP ホストには適用されません。これ（その呼び出しが何をするかの短い要約）を含めないと、最初の呼び出しが `missing property 'toolSummary'` で失敗します。
 >
-> **標準 MCP ホスト（Codex、Claude Code など）：** `npx -y agy-fast mcp`（または `node <plugin-dir>/scripts/install.mjs mcp`）で同じサーバーをマウントし、`npx -y agy-fast mcp-config --rules` でホストに依存しないルーティングルールを表示します（またはクイックスタートのスタンドアロン MCP の節を参照）。`dist/mcp-server.mjs` を手作業で配線する必要はありません。任意で `--tools`（ツールのサブセット）や `--schema-compat=minimal`（厳格な JSON Schema サブセットホスト向け。ランタイム検証は不変）を渡せます。
+> **標準 MCP ホスト（Codex、Claude Code など）：** ローカルクローンの `node <plugin-dir>/scripts/install.mjs mcp` で同じサーバーをマウントし、`node <plugin-dir>/scripts/install.mjs mcp-config --rules` でホスト非依存のルーティングルールを出力できます（クイックスタートのスタンドアロン MCP の節を参照）。任意で `--tools`（ツールのサブセット）や `--schema-compat=minimal`（厳格な JSON Schema サブセットホスト向け。ランタイム検証は不変）を渡せます。
 
 ### 1. `batch_search` — コード・パス・読み取り専用 Git 検索の並行実行
-- **1回の呼び出しで最大20件の混在クエリ：** `text`、`regex`、`glob`、`fuzzy`、読み取り専用の `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`）。クエリごとの `path` によるリポジトリ横断の検索も含みます。
-- **精密な制御：** `fileType`（例：`typescript`、`python`、`gdscript`）や `glob` でフィルタ、`outputMode`（`content` | `files_with_matches` | `count`）の切り替え、行をまたぐ `multiline: true` の有効化（`count` はファイルごとの出現回数を報告）、大文字小文字を区別しないパス照合のための `type: "fuzzy"`、`glob` クエリで新しい順に結果を得る `sortBy: "mtime"` の指定ができます。
-- **堅牢でインライン安全：** `rg` がインストールされていればそれを使い、自動的に Node.js にフォールバックします。LLM がよくする `glob` の間違い（`|` による選択肢や裸のキーワード）を自動復旧し、`≤8.8 KB` の UTF-8 上限を強制します。
+- **1回の呼び出しで最大20件の混在クエリ**（上限6並列プールで実行）：`text`、`regex`、`glob`、`fuzzy`、読み取り専用の `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`）。クエリごとの `path` によるリポジトリ横断検索にも対応。
+- **精密な制御：** `fileType`（例：`typescript`、`python`、`gdscript`）、`glob` フィルタ、`exclude` glob 配列（CLI `--exclude`）、`maxDepth`（`1..32`、CLI `--max-depth`）、`noIgnore`（CLI `--no-ignore`。明示指定がない限り `.git`/`node_modules` 等の高ノイズディレクトリは引き続き除外）、`outputMode`（`content` | `files_with_matches` | `count`）、`multiline: true`、`type: "fuzzy"`、および `sortBy: "mtime"` をサポート。
+- **堅牢でインライン安全：** `rg` がインストールされていればそれを使い、自動的に Node.js にフォールバックします。明示的に指定されたファイルが 2 MiB を超える場合はスキップ警告を返し、`glob` の誤用を自動復旧しつつ `≤8.8 KB` の UTF-8 上限を強制します。
 
 ### 2. `apply_edits` — アトミックな複数ハンク・複数ファイル編集＋検証
 - **1回の呼び出しで最大50ファイル：** ディスクに触れる前に、すべてのハンクと重なりをメモリ上で検証します（エラー時は変更されるファイルは `0`）。大きなバッチでは `bestEffort: true` を渡すと、有効なファイルはファイル単位でアトミックにコミットされ、失敗したファイルは最も近い行／ずれた行のスニペットを返し、対象を絞った再試行ができます。
@@ -263,7 +277,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 - **アウトライン＋便乗スライス：** 同じ15形式のアウトライン（ファイルごとに幅優先のウォーターフィリング）に対応し、さらに任意の小さな `[startLine, endLine]` スライスを、`≤8.8 KB` UTF-8 予算の範囲内で1回の呼び出しに含められます。一方で、大きな範囲の読み取り（`>150` 行）は組み込み `read_file` の並列実行へ誘導します。
 
 ### 5. `run_checks` — ビルド・Lint・テスト・診断の並行ランナー
-- **1回の呼び出しで最大12コマンド：** 独立した非対話型シェルコマンドを、有界なワーカープール（`concurrency: 1..8`）で実行します。コマンドごとのタイムアウト（`1..150 s`、Antigravity の `180 s` MCP 上限の下で呼び出し予算 `150 s` を共有）、ANSI エスケープの除去、許可リスト登録済みバイナリ（`git`、`npm`、`node`、`rg`、`pytest`、`cargo` など）を包む自明な `powershell -Command "..."` ラッパーの透過的な Windows アンラップを行い、PowerShell のコールドスタートのオーバーヘッドを回避します（PowerShell のコマンドレット／エイリアスには触れません）。
+- **1回の呼び出しで最大12コマンド：** 独立した非対話型コマンドを有界ワーカープール（`concurrency: 1..8`）で実行します。デフォルトのコマンド単位タイムアウトは `120` 秒（`1..150 s`、Antigravity の `180 s` MCP 上限下で呼び出し予算 `150 s` を共有）、ANSI エスケープ除去に対応。コマンド単位またはトップレベルの `shell`（`auto` | `powershell` | `pwsh` | `cmd`、CLI `--shell`）を指定でき、Windows の `auto` モードでは `.ps1`、PowerShell コマンドレット／エイリアス、複数行スクリプト、先頭の `&` 呼び出し演算子を UTF-8 `-EncodedCommand`（`-NoLogo -NoProfile -NonInteractive`）で自動実行しつつ、許可バイナリ（`git`、`npm`、`node`、`rg`、`pytest`、`cargo` など）を包む不要な `powershell -Command "..."` ラッパーを透過的に解除します。
 - **Head-Tail 適応型の出力モード：** `compact`（デフォルト）は、成功したコマンドを1行の要約に畳み、大きな失敗には **Head-Tail 折りたたみ** を使って、冒頭の根本原因エラーと末尾の要約／スタックの両方を `≤8.8 KB` インライン上限内に残します。`full` は診断用・監査用スクリプトのために stdout を保持し、上限に達した場合は Head-Tail 折りたたみを行います。
 
 <details>
@@ -301,14 +315,12 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | タスク | コマンド |
 | :--- | :--- |
 | **ヘルスチェック** *（Node、`rg`、ライブ MCP ハンドシェイク、`SessionStart` レイテンシ、マニフェスト検証、読み取り専用のローカルストレージ健全性）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs doctor` |
-| **更新の確認** *（読み取り専用）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --check` |
-| **今すぐ更新** *（ステージングし、入れ替え前に MCP スモークテストを実行）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update` |
-| **対話的な更新／バージョンのスキップ** *（`[y]es/[n]o/[s]kip`、または解除するには `none`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --prompt` *（または `update --skip-version <ver\|none>`）* |
+| **フォークの更新確認・適用** *（`AGY_FAST_REPO` でフォークを指定）* | `AGY_FAST_REPO=https://github.com/bro4cvf-hash/agy-fast.git node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --channel main` |
+| **更新の確認のみ** *（読み取り専用）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --check` |
 | **自動更新の設定** *（`auto` \| `notify` \| `off`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update notify --interval 24` |
 | **MCP ツールの読み込み方法／編集形式の切り替え** *（`--tool-loading eager\|lazy`、`--edits-format auto\|array\|string`。更新後も保持される）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tool-loading lazy` *（または `config --edits-format array`）* |
 | **直接 CLI モード** *（Swarm ワーカーや非 MCP スクリプト向け）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
-| **スタンドアロン MCP stdio サーバー** *（標準 MCP ホスト。`--tools`、`--schema-compat=minimal`、`--cli` を転送）* | `npx -y agy-fast mcp` *（または `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
-| **MCP 設定／汎用ルールの生成** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `npx -y agy-fast mcp-config --rules` *（または `node .../scripts/install.mjs mcp-config`）* |
+| **MCP 設定／汎用ルールの生成** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp-config --rules` |
 | **クリーンなアンインストール** | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` |
 
 > ローカルリポジトリのクローンからは、`./install.sh <command>`（macOS/Linux）と `.\install.ps1 <command>`（Windows）が同じサブコマンド（`doctor`、`update`、`config`、`uninstall`）を受け付けます。
@@ -337,6 +349,8 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | `AGY_FAST_HOST` | 例：`cli@1.5.14`、`ide@2.7.0`、`desktop@2.34.0` | 自動検出された Antigravity のホストサーフェスとバージョンを上書き |
 | `AGY_FAST_TOOLS` | カンマ区切りのツール名 *（デフォルト：全5つ）* | 指定した MCP ツールのサブセットだけを公開（`--tools <list>` でも可。例：読み取り専用モードの `batch_search,quick_outline,read_slices`） |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *（デフォルト）* \| `minimal` | 厳格な JSON Schema サブセットホスト向けに、`tools/list` から数値／配列の範囲キーワード（`minimum`／`maximum`／`minItems`／`maxItems`）を除去（`--schema-compat=minimal` でも可。ランタイム検証は不変） |
+| `AGY_FAST_ENFORCE` | `1` *（デフォルト）* \| `off` \| `0` \| `false` \| `disabled` | `PreToolUse` バッチ強制ガードフック（`dist/pre-tool-use.mjs`）を有効／無効化 |
+| `AGY_FAST_HOOK_STATE_DIR` | ディレクトリパス *（デフォルト：`<os.tmpdir()>/agy-fast-pretool`）* | `PreToolUse` のセッション単位ステップガード状態ファイルの保存先ディレクトリを上書き |
 
 **更新の適用：** 更新された `rules/AGENTS.md` と `dist/session-start.mjs` は、次の新しいセッションで自動的に有効になります。Antigravity Desktop 2.0 / IDE では、常駐する MCP サーバープロセスをリフレッシュするために、ウィンドウを1回リロードまたは再起動してください。
 
@@ -349,7 +363,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 - **タグ乗っ取り対策、`SHA256SUMS.txt` 検証、SLSA ビルド来歴（`v0.3.4+`）：** バックグラウンド更新チェックはデフォルトで **`notify` のみ**（`auto` はオプトイン、`off` はすべてのネットワーク確認を無効化）とし、対象コミット SHA と GitHub 比較 diff URL を表示します。更新時は注釈付きタグ（`^{}`）を展開し `knownTagCommits` を固定して強制再タグ／乗っ取りリリースを拒否（`--force` でも拒否）、クローン後の `HEAD` をフェイルクローズ検証、Release の `SHA256SUMS.txt` ダイジェストを定数時間 `timingSafeEqual` で照合します（Windows でも LF 固定クローン。厳格モードは `AGY_FAST_REQUIRE_CHECKSUMS=1`）。CI／Release ワークフローは全 GitHub Actions を40文字のコミット SHA に固定し、SLSA ビルド来歴証明（`actions/attest-build-provenance`）を公開します。
 - **最小権限の読み取り専用＆プロジェクト単位の分離：** `--tools batch_search,quick_outline,read_slices`（または `AGY_FAST_TOOLS`）で MCP サーバーをいつでも読み取り専用に制限でき、`--project` で単一リポジトリのみにスコープ可能です。
 - **安全性やバイナリの改変なし：** クライアントバイナリへのパッチ、認証の変更、Antigravity に組み込まれた安全性評価のバイパスは行いません。
-- **ステップごとのブロックフックはゼロ＆フェイルオープン起動：** `PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation`、`Stop` のフックは登録しません。ディレクトリが読めない場合や stdin が不正な場合、`SessionStart` は `{}` を返してクリーンに終了し、セッションをブロックすることは決してありません。
+- **フェイルオープンなフックと100% ローカル実行：** `SessionStart` と `PreToolUse` フックは、ディレクトリが読めない場合や不正な入力に対しても安全にフェイルオープンし（`{}` または `{"decision":"allow"}` を返却）、セッションをブロックしません。すべての MCP ツールとベンチマークは完全にローカルで完結します。
 - **ローカルファースト、ランタイム依存ゼロ、2分で独立監査可能：** 5つの MCP ツールとベンチマーク CLI はすべて100%ローカルで動作し、コードやトランスクリプトのアップロードはゼロ、ランタイム `dependencies` もゼロです。同梱の `dist/*.mjs` バンドルは非圧縮の ESM で、`src/` からバイト単位で再現可能です。2分で確認できる独立検証手順（`npm run build && git diff --exit-code -- dist/`、`SHA256SUMS.txt`、`gh attestation verify`）は [`SECURITY.md`](SECURITY.md) を参照してください。
 
 ## FAQ
@@ -372,7 +386,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 いいえ — ハイブリッドなワークフローでそれらを補完します。組み込み `read_file` はローカルで許可リスト登録済み（`~7 ms`、`46 KB / 800 行/呼び出し`、リモート／安全性チェックなし）であるため、`agy-fast` は単一ファイル（`<=800` 行）と既知の行範囲を組み込み `read_file` の並列実行へそのまま流し、一方で複数クエリの検索、大きなファイルのアウトライン、インライン `verify` 付きの複数ハンク／複数ファイル編集、並行チェックを MCP で処理します。
 
 ### `agy-fast` はカスタムエージェントの4倍クォータ課金や、追加の安全性レビューのオーバーヘッドを引き起こしますか（そして、なぜ小さなタスクでは MCP ツールが使われなかったのですか）？
-- **カスタムエージェントの4倍乗数なし**：`agy-fast` は**カスタムエージェントをゼロ**（`agents 0`）で出荷します — あるのは5つの MCP ツール、チェックなしの `SessionStart` フック、ルーティングルールだけです。
+- **カスタムエージェントの4倍乗数なし**：`agy-fast` は**カスタムエージェントをゼロ**（`agents 0`）で出荷します — あるのは5つの MCP ツール、`SessionStart`/`PreToolUse` フック、ルーティングルールだけです。
 - **逐次安全性レビューを `1/N` に削減（Desktop `v2.35–v2.36` / CLI `v1.5.x`）**：Antigravity は3層の安全性パイプライン（`agy_tool_safety` ローカル・マイクロ秒許可リスト → `sir_flash_lite` クラウドレビュー `~1.1–1.5 s` → フラグされた高リスクアクションに対する `severe_internal_risks_agy` ディープレビュー `~5–6 s`）を実行します。組み込み `read_file` はローカル許可リストにヒットします（クラウド呼び出し `0`）が、ファーストパーティの変更系ツール（`edit_file`、`write_file`、`webview_browser`、`invoke_subagent`）と MCP ツールはいずれも Tier 1 では `unsupported_tool` と報告され、Tier 2（`sir_flash_lite`）で完全に理解・レビューされます。N 件の編集／チェックを1回の `apply_edits` または `run_checks` 呼び出しにまとめることで、レイテンシ、クラウドレビューの回数、Tier 3 へのエスカレーション露出を `1/N` に削減します。サニタイズされた実証監査については [`docs/SAFETY_MONITOR_ANALYSIS.md`](docs/SAFETY_MONITOR_ANALYSIS.md) を参照してください。
 - **小さなタスクと複数ファイルのタスク**：小さな1–2ファイルのタスク（ツール呼び出し5–6回）では、ルールは意図的にチェックなしの `read_file` と単一のネイティブツールに留まり、効果は `SessionStart` スナップショットと並列読み取りから得られます。MCP のバッチ化は、複数ファイル、複数クエリ、複数ハンクのセッションで自動的に有効になります。
 
@@ -393,7 +407,7 @@ Override Rule 3: Always allow direct image reads in the main session for UI/desi
 `agy-fast` は **Antigravity CLI（`agy`）**、**Antigravity Desktop 2.0**、**Antigravity IDE** に対応し、**macOS、Linux、Windows** で動作します。**Node.js >= 20** が必要で、ランタイム依存関係はゼロです（任意の `ripgrep`／`rg` には自動的に純粋な Node.js フォールバックがあります）。
 
 ### `agy-fast` はコードやトランスクリプトのデータを外部サーバーに送信しますか？
-いいえ。すべての MCP ツール、`SessionStart` スナップショットフック、トランスクリプト用ベンチマーク CLI は100%ローカルで動作します。任意のネットワークリクエストは、4時間に1回、公開されている GitHub リリースタグを確認する通知専用（`notify` デフォルト）のバックグラウンド更新チェッカーだけであり（手動で `update` を実行するか `config --auto-update auto` を有効にしない限りローカルファイルは書き換えません）、`config --auto-update off` または `AGY_FAST_AUTO_UPDATE=off` で完全に無効化できます。
+いいえ。すべての MCP ツール、`SessionStart`/`PreToolUse` フック、トランスクリプト用ベンチマーク CLI は100%ローカルで動作します。任意のネットワークリクエストは、4時間に1回、公開されている GitHub リリースタグを確認する通知専用（`notify` デフォルト）のバックグラウンド更新チェッカーだけであり（手動で `update` を実行するか `config --auto-update auto` を有効にしない限りローカルファイルは書き換えません）、`config --auto-update off` または `AGY_FAST_AUTO_UPDATE=off` で完全に無効化できます。
 
 ### 速度向上を検証したり、`agy-fast` をクリーンにアンインストールしたりするには？
 `node dist/benchmark.mjs analyze --local --split-usage` を実行すると、自分のローカルトランスクリプトを完全にオフラインでベンチマークできます。`agy-fast` をいつでも削除するには、`node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` を実行してください。
@@ -451,25 +465,20 @@ npm run bench:stress # Run 11-scenario end-to-end stress & performance benchmark
 npm run validate    # Run `agy plugin validate --strict .`
 ```
 
-## MCP ディレクトリ
-
-<a href="https://glama.ai/mcp/servers/INK-Q/agy-fast">
-  <img width="380" src="https://glama.ai/mcp/servers/INK-Q/agy-fast/badge" alt="agy-fast MCP server on Glama" />
-</a>
-
 ## Star History
 
-<a href="https://www.star-history.com/#INK-Q/agy-fast&Date">
+<a href="https://www.star-history.com/#bro4cvf-hash/agy-fast&Date">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=INK-Q/agy-fast&type=Date&theme=dark" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=INK-Q/agy-fast&type=Date" />
-    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=INK-Q/agy-fast&type=Date" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=bro4cvf-hash/agy-fast&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=bro4cvf-hash/agy-fast&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=bro4cvf-hash/agy-fast&type=Date" />
   </picture>
 </a>
 
-## ライセンス
+## アップストリームへの帰属とライセンス
 
-[MIT](LICENSE)
+- **アップストリームプロジェクト：** [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast)（[inkwhite](https://github.com/INK-Q) およびコントリビューター）— リリース履歴は [CHANGELOG.md](CHANGELOG.md)、実証レポートは [`docs/ANALYSIS_REPORT.md`](docs/ANALYSIS_REPORT.md) と [`docs/SAFETY_MONITOR_ANALYSIS.md`](docs/SAFETY_MONITOR_ANALYSIS.md) を参照してください。
+- **ライセンス：** [MIT](LICENSE)
 
 ## 謝辞
 

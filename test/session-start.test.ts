@@ -3,9 +3,12 @@ import { execFileSync, spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { after, before, describe, it } from "node:test";
+import { readStdin } from "../src/utils/hook-io.js";
 import {
   buildWorkspaceSnapshot,
+  detectOversizedWorkspaceRuleFiles,
   isHomeOrSystemRoot,
   parsePorcelainBranchHeader,
   toWorkspaceRelativeStatusLine,
@@ -13,6 +16,7 @@ import {
 import {
   isPluginInstallDir,
   resolveSessionWorkspaceDir,
+  resolveSessionWorkspaceInfo,
 } from "../src/utils/session-workspace.js";
 
 const HOOK_SCRIPT = path.resolve(process.cwd(), "dist", "session-start.mjs");
@@ -29,6 +33,8 @@ function runHook(
     delete env.AGY_FAST_HOST;
     delete env.AGY_FAST_EDITS_FORMAT;
     delete env.AGY_FAST_CACHE_DIR;
+    delete env.AGY_FAST_TOOLS;
+    delete env.AGY_FAST_DISABLED_TOOLS;
     delete env.NODE_USE_ENV_PROXY;
     for (const [k, v] of Object.entries(extraEnv)) {
       if (v === undefined) delete env[k];
@@ -1322,6 +1328,169 @@ describe("session-start hook", () => {
       assert.match(warnMsg, /\(\+1 more\)/);
     } finally {
       await fs.rm(tmpRuleWs, { recursive: true, force: true });
+    }
+  });
+
+  it("emits [agy-fast tools] notice only when tools are disabled and stays <=1500 B", async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-tools-hook-"));
+    const fakeHome = path.join(tmpBase, "home");
+    const fakePlugin = path.join(tmpBase, "plugin");
+    const fakeCache = path.join(fakeHome, ".gemini", "cache", "agy-fast");
+    await Promise.all([
+      fs.mkdir(path.join(fakeHome, ".gemini", "config"), { recursive: true }),
+      fs.mkdir(fakeCache, { recursive: true }),
+      fs.mkdir(fakePlugin, { recursive: true }),
+    ]);
+    try {
+      await fs.writeFile(
+        path.join(fakePlugin, "mcp_config.json"),
+        JSON.stringify({
+          mcpServers: {
+            fast: {
+              command: "node",
+              args: ["${PLUGIN_ROOT}/dist/mcp-server.mjs"],
+              tools: {
+                batch_search: { eager: true, disabled: true },
+                apply_edits: { eager: true },
+                read_slices: { eager: true },
+                quick_outline: { eager: true },
+                run_checks: { eager: true },
+              },
+            },
+          },
+        }),
+        "utf8",
+      );
+
+      const disabledRes = await runHook(JSON.stringify({ cwd: plainDir }), {
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        AGY_FAST_CACHE_DIR: fakeCache,
+        PLUGIN_ROOT: fakePlugin,
+      });
+      assert.equal(disabledRes.code, 0);
+      const disabledMsg: string = JSON.parse(disabledRes.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+      assert.ok(disabledMsg);
+      assert.ok(Buffer.byteLength(disabledMsg, "utf8") <= 1500);
+      assert.match(
+        disabledMsg,
+        /\[agy-fast tools\] disabled: batch_search \| enabled: apply_edits, read_slices, quick_outline, run_checks/,
+      );
+
+      // Re-enable all tools -> 0 extra notice bytes
+      await fs.writeFile(
+        path.join(fakePlugin, "mcp_config.json"),
+        JSON.stringify({
+          mcpServers: {
+            fast: {
+              command: "node",
+              args: ["${PLUGIN_ROOT}/dist/mcp-server.mjs"],
+              tools: {
+                batch_search: { eager: true },
+                apply_edits: { eager: true },
+                read_slices: { eager: true },
+                quick_outline: { eager: true },
+                run_checks: { eager: true },
+              },
+            },
+          },
+        }),
+        "utf8",
+      );
+      const enabledRes = await runHook(JSON.stringify({ cwd: plainDir }), {
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        AGY_FAST_CACHE_DIR: fakeCache,
+        PLUGIN_ROOT: fakePlugin,
+      });
+      assert.equal(enabledRes.code, 0);
+      const enabledMsg: string = JSON.parse(enabledRes.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+      assert.ok(enabledMsg);
+      assert.doesNotMatch(enabledMsg, /\[agy-fast tools\]/);
+    } finally {
+      await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it("readStdin resolves immediately on complete JSON without EOF, respects timeout on partial data, and enforces maxBytes", async () => {
+    const completeStream = new PassThrough();
+    const completePromise = readStdin(1000, { stream: completeStream });
+    completeStream.write('{"cwd":"/tmp/demo"}');
+    const completeText = await completePromise;
+    assert.equal(completeText, '{"cwd":"/tmp/demo"}');
+
+    const partialStream = new PassThrough();
+    const start = Date.now();
+    const partialPromise = readStdin(40, { stream: partialStream });
+    partialStream.write('{"incomplete":');
+    const partialText = await partialPromise;
+    assert.equal(partialText, '{"incomplete":');
+    assert.ok(Date.now() - start >= 25);
+
+    const cappedStream = new PassThrough();
+    const cappedPromise = readStdin(500, { maxBytes: 10, stream: cappedStream });
+    cappedStream.write("0123456789abcdef");
+    assert.equal(await cappedPromise, "0123456789");
+  });
+
+  it("resolveSessionWorkspaceInfo deduplicates isHomeOrSystemRoot probes and forwards isHomeRoot to snapshot helpers", async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-home-dedup-"));
+    const fakeHome = path.join(tmpBase, "home");
+    const projDir = path.join(fakeHome, "proj");
+    await fs.mkdir(projDir, { recursive: true });
+    await fs.writeFile(
+      path.join(projDir, "package.json"),
+      JSON.stringify({ name: "dedup-proj" }),
+      "utf8",
+    );
+
+    const origRealpath = fs.realpath as (...args: unknown[]) => Promise<string>;
+    const realpathCalls: string[] = [];
+    (fs as unknown as { realpath: (...args: unknown[]) => Promise<string> }).realpath = (
+      p: unknown,
+      ...rest: unknown[]
+    ) => {
+      realpathCalls.push(String(p));
+      return origRealpath(p, ...rest);
+    };
+    try {
+      const projRes = await resolveSessionWorkspaceInfo(
+        { cwd: projDir, workspacePaths: [projDir] },
+        process.cwd(),
+        { HOME: fakeHome, USERPROFILE: fakeHome },
+      );
+      assert.deepEqual(projRes, { workspaceDir: projDir, isHomeRoot: false });
+      assert.equal(
+        realpathCalls.filter((p) => path.resolve(p) === path.resolve(projDir)).length,
+        1,
+      );
+
+      realpathCalls.length = 0;
+      const homeRes = await resolveSessionWorkspaceInfo(
+        { cwd: fakeHome },
+        process.cwd(),
+        { HOME: fakeHome, USERPROFILE: fakeHome },
+      );
+      assert.deepEqual(homeRes, { workspaceDir: fakeHome, isHomeRoot: true });
+
+      // Forwarding isHomeRoot skips redundant isHomeOrSystemRoot / realpath checks
+      realpathCalls.length = 0;
+      const oversizedHome = await detectOversizedWorkspaceRuleFiles(fakeHome, {
+        isHomeRoot: true,
+      });
+      assert.deepEqual(oversizedHome, []);
+      assert.equal(realpathCalls.length, 0);
+
+      const snap = await buildWorkspaceSnapshot(projDir, { isHomeRoot: false });
+      assert.ok(snap);
+      assert.match(snap, /package\.json \(dedup-proj\)/);
+      assert.equal(
+        realpathCalls.filter((p) => path.resolve(p) === path.resolve(projDir)).length,
+        0,
+      );
+    } finally {
+      (fs as unknown as { realpath: (...args: unknown[]) => Promise<string> }).realpath = origRealpath;
+      await fs.rm(tmpBase, { recursive: true, force: true });
     }
   });
 });

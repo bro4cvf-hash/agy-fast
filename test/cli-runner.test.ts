@@ -20,7 +20,7 @@ function runCliSubprocess(
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [MCP_SERVER_SCRIPT, "--cli", ...args], {
       cwd: options.cwd,
-      env: { ...process.env, AGY_FAST_FEEDBACK: "off" },
+      env: { ...process.env },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -762,5 +762,40 @@ describe("agy-fast --cli direct runner", () => {
     );
     assert.equal(code, 0, stderr);
     assert.match(stdout, /src\/math\.ts/);
+  });
+
+  it("supports --include-dirs and --only-dirs on --cli search", async () => {
+    const cliDir = path.join(tmpDir, "cli-dir-list");
+    await fs.mkdir(path.join(cliDir, "sub-a", "nested"), { recursive: true });
+    await fs.mkdir(path.join(cliDir, "sub-b"), { recursive: true });
+    await fs.writeFile(path.join(cliDir, "top.ts"), "export const x = 1;\n", "utf8");
+
+    const parsed = parseBatchSearchCliArgs([
+      "--include-dirs",
+      "--max-depth",
+      "1",
+      "--glob",
+      "*",
+      "--only-dirs",
+      "--glob",
+      "*",
+    ]);
+    assert.equal(parsed.queries.length, 2);
+    assert.equal(parsed.queries[0]?.includeDirs, true);
+    assert.equal(parsed.queries[1]?.onlyDirs, true);
+
+    const out = new PassThrough();
+    const err = new PassThrough();
+    const stdin = Object.assign(new PassThrough(), { isTTY: true });
+    let stdout = "";
+    let stderr = "";
+    out.on("data", (d) => (stdout += d.toString("utf8")));
+    err.on("data", (d) => (stderr += d.toString("utf8")));
+    const code = await runAgyFastCli(
+      ["search", "--only-dirs", "--max-depth", "1", "--glob", "*"],
+      { cwd: cliDir, stdin, stdout: out, stderr: err },
+    );
+    assert.equal(code, 0, stderr);
+    assert.deepEqual(stdout.trim().split("\n").slice(1), ["sub-a/", "sub-b/"]);
   });
 });

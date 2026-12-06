@@ -1,36 +1,44 @@
-import { runAgyFastCli } from "./cli-runner.js";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import {
   createAgyFastServer,
   parseMcpServerCliArgs,
   printMcpServerHelp,
 } from "./mcp-server-core.js";
 
-export {
-  ALL_MCP_TOOLS,
-  createAgyFastServer,
-  parseMcpServerCliArgs,
-  parseSchemaCompatMode,
-  parseServerCliArgs,
-  parseToolFilter,
-  printMcpServerHelp,
-  sanitizeSchemaToMinimalSubset,
-  type AgyFastServerOptions,
-  type AgyFastToolName,
-  type SchemaCompatMode,
-} from "./mcp-server-core.js";
+function isDirectEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const selfPath = fileURLToPath(import.meta.url);
+    if (entry === selfPath) return true;
+    const realEntry =
+      typeof fs.realpathSync.native === "function"
+        ? fs.realpathSync.native(entry)
+        : fs.realpathSync(entry);
+    const realSelf =
+      typeof fs.realpathSync.native === "function"
+        ? fs.realpathSync.native(selfPath)
+        : fs.realpathSync(selfPath);
+    return process.platform === "win32"
+      ? realEntry.toLowerCase() === realSelf.toLowerCase()
+      : realEntry === realSelf;
+  } catch {
+    return false;
+  }
+}
 
-function main(): void {
+async function main(): Promise<void> {
   if (process.argv[2] === "--cli") {
-    void runAgyFastCli(process.argv.slice(3))
-      .then((code) => {
-        process.exitCode = code;
-      })
-      .catch((err) => {
-        process.stderr.write(
-          `Error: ${err instanceof Error ? err.message : String(err)}\n`,
-        );
-        process.exitCode = 1;
-      });
+    try {
+      const { runAgyFastCli } = await import("./cli-runner.js");
+      process.exitCode = await runAgyFastCli(process.argv.slice(3));
+    } catch (err) {
+      process.stderr.write(
+        `Error: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+      process.exitCode = 1;
+    }
     return;
   }
 
@@ -53,7 +61,7 @@ function main(): void {
   const exitImmediately = () => {
     process.exit(0);
   };
-  const flushAndExit = () => {
+  const flushAndExit = async () => {
     if (flushing) return;
     flushing = true;
     // Failsafe timer prevents broken Windows named pipes from stalling stdout.end()
@@ -62,12 +70,17 @@ function main(): void {
       process.exit(0);
     }, 150);
     failsafe.unref();
+    const drainStdout = new Promise<void>((resolve) => {
+      try {
+        // Wait for buffered stdout pipe writes (>64KB) to drain before exiting
+        process.stdout.end(() => resolve());
+      } catch {
+        resolve();
+      }
+    });
     try {
-      // Wait for buffered stdout pipe writes (>64KB) to drain before exiting
-      process.stdout.end(() => {
-        process.exit(0);
-      });
-    } catch {
+      await drainStdout;
+    } finally {
       process.exit(0);
     }
   };
@@ -88,7 +101,11 @@ function main(): void {
   if (process.platform === "win32") {
     process.on("SIGBREAK", exitImmediately);
   }
-  server.listen(process.stdin, process.stdout, flushAndExit);
+  server.listen(process.stdin, process.stdout, () => {
+    void flushAndExit();
+  });
 }
 
-main();
+if (isDirectEntrypoint()) {
+  void main();
+}

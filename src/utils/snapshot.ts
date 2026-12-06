@@ -29,7 +29,7 @@ const WORKSPACE_RULE_DIRS = [
 
 export async function detectOversizedWorkspaceRuleFiles(
   workspaceDir: string,
-  options: { limitBytes?: number; scanTimeoutMs?: number } = {},
+  options: { limitBytes?: number; scanTimeoutMs?: number; isHomeRoot?: boolean } = {},
 ): Promise<OversizedRuleFile[]> {
   const limitBytes =
     typeof options.limitBytes === "number" &&
@@ -43,7 +43,11 @@ export async function detectOversizedWorkspaceRuleFiles(
       : DEFAULT_SCAN_TIMEOUT_MS;
   const deadlineMs = performance.now() + scanTimeoutMs;
 
-  if (await isHomeOrSystemRoot(workspaceDir, deadlineMs)) {
+  const isHomeRoot =
+    typeof options.isHomeRoot === "boolean"
+      ? options.isHomeRoot
+      : await isHomeOrSystemRoot(workspaceDir, deadlineMs);
+  if (isHomeRoot) {
     return [];
   }
 
@@ -107,6 +111,7 @@ export interface SnapshotOptions {
   gitTimeoutMs?: number;
   scanTimeoutMs?: number;
   gitExec?: typeof execBinaryAsync;
+  isHomeRoot?: boolean;
 }
 
 const HARDENED_GIT_BASE_ARGS = [
@@ -1163,7 +1168,9 @@ export async function buildWorkspaceSnapshot(
   // Start git summary in parallel with home-root detection and shared root readdir
   const gitPromise = getGitSummary(workspaceDir, gitTimeoutMs, options.gitExec);
   const [isHomeRoot, topRes] = await Promise.all([
-    isHomeOrSystemRoot(workspaceDir, scanDeadline),
+    typeof options.isHomeRoot === "boolean"
+      ? Promise.resolve(options.isHomeRoot)
+      : isHomeOrSystemRoot(workspaceDir, scanDeadline),
     raceWithDeadline(
       fs.readdir(workspaceDir, { withFileTypes: true }),
       scanDeadline,

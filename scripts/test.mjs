@@ -46,20 +46,21 @@ try {
   await fs.rm(tmpOutDir, { recursive: true, force: true });
   await fs.mkdir(tmpOutDir, { recursive: true });
 
-  const outFiles = [];
-  for (const file of entries) {
-    const outFile = path.join(tmpOutDir, file.replace(/\.ts$/, ".mjs"));
-    await build({
-      entryPoints: [path.join(testDir, file)],
-      outfile: outFile,
-      bundle: true,
-      platform: "node",
-      target: "node20",
-      format: "esm",
-      sourcemap: "inline",
-    });
-    outFiles.push(outFile);
-  }
+  const outFiles = await Promise.all(
+    entries.map(async (file) => {
+      const outFile = path.join(tmpOutDir, file.replace(/\.ts$/, ".mjs"));
+      await build({
+        entryPoints: [path.join(testDir, file)],
+        outfile: outFile,
+        bundle: true,
+        platform: "node",
+        target: "node20",
+        format: "esm",
+        sourcemap: "inline",
+      });
+      return outFile;
+    }),
+  );
 
   const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
   const supportsTestConcurrency = nodeMajor > 20 || (nodeMajor === 20 && nodeMinor >= 10);
@@ -86,7 +87,6 @@ try {
   testEnv.HOME = testHome;
   testEnv.USERPROFILE = testHome;
   testEnv.GIT_CONFIG_NOSYSTEM = "1";
-  testEnv.AGY_FAST_FEEDBACK = "off";
   if (process.platform === "win32") {
     const drive = path.parse(testHome).root.replace(/[\\/]+$/, "");
     testEnv.HOMEDRIVE = drive;

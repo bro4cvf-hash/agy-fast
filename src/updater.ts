@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -5,7 +6,23 @@ import {
   parseUpdateChannel,
   runPluginUpdate,
   skipUpdateVersion,
+  toComparePath,
   type UpdateChannel,
+} from "./utils/updater-core.js";
+
+export {
+  UPDATER_RUNTIME_FILES,
+  UPDATER_OPTIONAL_FILES,
+  EAGER_MCP_TOOLS,
+  DEFAULT_REPO_URL,
+  DEFAULT_GITHUB_SLUG,
+  getHomeDir,
+  getUpdaterStatePath,
+  canonicalizeExistingPath,
+  toComparePath,
+  syncRuntimeFilesAtomically,
+  applyToolLoadingToMcpConfig,
+  parseToolLoadingMode,
 } from "./utils/updater-core.js";
 
 function requireFlagValue(args: string[], idx: number, flag: string): string {
@@ -143,16 +160,34 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  if (!process.argv.includes("--background")) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    if (process.argv.includes("--json")) {
-      process.stdout.write(
-        `${JSON.stringify({ status: "error", message: errMsg, error: errMsg }, null, 2)}\n`,
-      );
-    } else {
-      process.stderr.write(`Error: ${errMsg}\n`);
+function isMainEntrypoint(): boolean {
+  const entryArg = process.argv[1];
+  if (!entryArg) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  const resolveReal = (p: string): string => {
+    try {
+      return typeof fs.realpathSync.native === "function"
+        ? fs.realpathSync.native(p)
+        : fs.realpathSync(p);
+    } catch {
+      return path.resolve(p);
     }
-    process.exitCode = 1;
-  }
-});
+  };
+  return toComparePath(resolveReal(entryArg)) === toComparePath(resolveReal(selfPath));
+}
+
+if (isMainEntrypoint()) {
+  main().catch((err) => {
+    if (!process.argv.includes("--background")) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (process.argv.includes("--json")) {
+        process.stdout.write(
+          `${JSON.stringify({ status: "error", message: errMsg, error: errMsg }, null, 2)}\n`,
+        );
+      } else {
+        process.stderr.write(`Error: ${errMsg}\n`);
+      }
+      process.exitCode = 1;
+    }
+  });
+}

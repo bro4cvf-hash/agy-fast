@@ -6,27 +6,26 @@
   <img src="assets/logo.svg" alt="agy-fast logo" width="80" />
 </picture>
 
-# agy-fast
+# agy-fast <sub><sup>(`bro4cvf-hash` 分支)</sup></sub>
 
-**面向 Google Antigravity 的合規延遲、Token 額度與工具呼叫加速外掛**
+**[`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast) 增強分支 — 面向 Google Antigravity 的合規延遲、Token 額度與工具呼叫加速外掛**
 
-[![版本](https://img.shields.io/github/v/tag/INK-Q/agy-fast?label=version&sort=semver&style=flat-square&color=38BDF8&labelColor=0F172A)](CHANGELOG.md)
-[![npm](https://img.shields.io/npm/v/agy-fast?style=flat-square&logo=npm&logoColor=white&color=CB3837&labelColor=0F172A)](https://www.npmjs.com/package/agy-fast)
-[![GitHub Stars](https://img.shields.io/github/stars/INK-Q/agy-fast?style=flat-square&color=FACC15&labelColor=0F172A)](https://github.com/INK-Q/agy-fast/stargazers)
+[![Upstream](https://img.shields.io/badge/fork%20of-INK--Q%2Fagy--fast-38BDF8?style=flat-square&labelColor=0F172A)](https://github.com/INK-Q/agy-fast)
+[![Base Version](https://img.shields.io/badge/base-v0.3.4-38BDF8?style=flat-square&labelColor=0F172A)](CHANGELOG.md)
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-22C55E?style=flat-square&logo=node.js&logoColor=white&labelColor=0F172A)](#快速開始)
 [![零執行階段依賴](https://img.shields.io/badge/runtime%20deps-0-38BDF8?style=flat-square&labelColor=0F172A)](#工作原理)
 [![支援平台](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-64748B?style=flat-square&labelColor=0F172A)](#快速開始)
 [![MIT 協議](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square&labelColor=0F172A)](LICENSE)
-[![Glama MCP Server](https://glama.ai/mcp/servers/INK-Q/agy-fast/badges/score.svg)](https://glama.ai/mcp/servers/INK-Q/agy-fast)
-[![HOL Guard Verified](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dink-q%252Fagy-fast%26metric%3Dscore&style=flat-square&labelColor=0F172A)](https://hol.org/registry/plugins/ink-q%2Fagy-fast?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=ink-q%2Fagy-fast&ref=plugin-author-5dc88d78)
 
-[English](README.md) · [簡體中文](README.zh-CN.md) · 繁體中文 · [日本語](README.ja.md) · [快速開始](#快速開始) · [實測資料](#實測資料) · [MCP 工具](#5-個核心-mcp-工具) · [效能分析報告](docs/ANALYSIS_REPORT.zh-CN.md) · [安全審批分析](docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md) · [更新日誌](CHANGELOG.md)
+[English](README.md) · [簡體中文](README.zh-CN.md) · 繁體中文 · [日本語](README.ja.md) · [分支新增特性](#分支新增特性) · [快速開始](#快速開始) · [實測資料](#實測資料) · [MCP 工具](#5-個核心-mcp-工具) · [效能分析報告](docs/ANALYSIS_REPORT.zh-CN.md) · [安全審批分析](docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md) · [更新日誌](CHANGELOG.md)
 
 </div>
 
 <br />
 
-**`agy-fast`** 是一款面向 **Google Antigravity**（CLI `agy`、Desktop 2.0 與 IDE）的零依賴、合規本機 [MCP](https://modelcontextprotocol.io/) 加速外掛。它透過單次本機呼叫合併高頻程式碼搜尋、多語言符號大綱擷取、跨檔案原子編輯與並行建置／測試，並在工作階段啟動時注入 `<50 ms` 的工作區快照，顯著降低任務耗時、Token 折算額度與上傳流量——僅基於官方擴充介面運作，不修改用戶端程式，也不繞過 Antigravity 的內建安全驗證。
+本儲存庫是 [**`INK-Q/agy-fast`**](https://github.com/INK-Q/agy-fast)（基於 `v0.3.4`）的活躍增強分支。**`agy-fast`** 是一款面向 **Google Antigravity**（CLI `agy`、Desktop 2.0 與 IDE）的零依賴、合規本機 [MCP](https://modelcontextprotocol.io/) 加速外掛。它透過單次本機呼叫合併高頻程式碼搜尋、多語言符號大綱擷取、跨檔案原子編輯與並行建置／測試，並在工作階段啟動時注入 `<50 ms` 的工作區快照，顯著降低任務耗時、Token 折算額度與上傳流量——僅基於官方擴充介面運作，不修改用戶端程式，也不繞過 Antigravity 的內建安全驗證。
+
+在原版 `INK-Q/agy-fast` 基礎上，本分支新增了**`PreToolUse` 批次強制守衛**、**Windows PowerShell 自動路由與 `-EncodedCommand`**、**`batch_search` 的 `exclude`/`maxDepth`/`noIgnore`/目錄控制**、**多目標 `cwd` 智慧推斷**以及**更精準的路由規則**。
 
 | 每 10 次操作所需的模型回合數 | 綜合折算 Token 額度 | 工具回傳的上傳位元組 | 磁碟寫入溢出與用戶端侵入 |
 | :---: | :---: | :---: | :---: |
@@ -36,31 +35,47 @@
   <img src="assets/demo-before-after-zh.gif" alt="agy-fast 加速前後多檔案任務實測比較：6 輪 48.2s 降至 2 輪 14.1s，零磁碟溢寫" width="100%" />
 </p>
 
+## 分支新增特性
+
+| 領域 | 相對上游 [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast) 的增強項目 |
+| :--- | :--- |
+| **前置批次強制守衛（`PreToolUse` 鉤子）** | 新增 [`dist/pre-tool-use.mjs`](dist/pre-tool-use.mjs)（[`hooks.json`](hooks.json) 中比對 `edit_file\|write_file\|run_command\|swarm` 的 `PreToolUse` 鉤子），當可合併至 `apply_edits` 或 `run_checks` 時攔截序列/並行 `edit_file`/`write_file` 與並行 `run_command`（自動放行 Artifact、`Append: true`、大檔案獨立寫入及不可合併/背景常駐指令；可透過 `AGY_FAST_ENFORCE=0` 關閉）。 |
+| **升級版 `batch_search`** | 新增 `maxDepth`（`1..32`，CLI `--max-depth`）、`noIgnore`（CLI `--no-ignore`，除非顯式指定路徑否則仍略過 `.git`/`node_modules` 等高噪目錄）、`exclude` Glob 陣列（CLI `--exclude`）、6 路有界並行池、自適應預設回傳筆數上限，以及顯式目標檔案超過 2 MiB 時的略過警告。 |
+| **Windows PowerShell 路由與 `run_checks` 逾時** | 新增 `shell` 選項（`auto` \| `powershell` \| `pwsh` \| `cmd`，CLI `--shell`），Windows `auto` 模式下自動透過 UTF-8 `-EncodedCommand`（`-NoLogo -NoProfile -NonInteractive`）執行 `.ps1` 腳本、PowerShell cmdlet/別名、多行腳本與前置 `&` 呼叫運算子（同時拆解針對標準二進位檔的冗餘 `powershell -Command "..."` 包裝）；預設 `timeoutSec` 提升至 `120` s（共享 `150` s MCP 預算）並在逾時時給出 `run_command` 建議。 |
+| **更智慧的 `apply_edits` 診斷與 `cwd` 推斷** | 優先提供最接近的錨點行提示與準確的縮排/Tab 失配說明；當宿主端未提供 MCP `roots/list` 時，若所有目標均為完整絕對路徑則自動推斷共同父目錄作為 `cwd`。 |
+
 ## 快速開始
 
 **環境要求：Node.js >= 20**（無需執行 `npm install`，儲存庫已附帶未混淆的零依賴單一檔案 ESM 產物 `dist/*.mjs`）。可選安裝 [`ripgrep` (`rg`)](https://github.com/BurntSushi/ripgrep) 進一步加速程式碼搜尋（未安裝時自動回退至純 Node.js 並行遍歷）。
 
-### 一行指令安裝（推薦）
+### 從本分支安裝（推薦）
 
-自動將必要執行檔案安裝至 `~/.gemini/config/plugins/agy-fast`，若本機存在 `agy` CLI 則自動執行嚴格驗證與啟用，並完成 MCP 與 `SessionStart` 即時自檢：
+#### 本機複製安裝（跨平台通用）
+```bash
+git clone https://github.com/bro4cvf-hash/agy-fast.git
+cd agy-fast
+node scripts/install.mjs install
+```
+
+> [!TIP]
+> **參與本分支開發？** 傳入 `--link`（`node scripts/install.mjs install --link`），讓 Antigravity 透過符號連結/聯接點直接載入本機儲存庫，無需每次 `npm run build` 後重新複製。
+
+#### 一行指令遠端安裝（將 `AGY_FAST_REPO` 指向本分支）
 
 **macOS / Linux：**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/INK-Q/agy-fast/main/install.sh | sh
+AGY_FAST_REPO=https://github.com/bro4cvf-hash/agy-fast.git \
+  sh -c "$(curl -fsSL https://raw.githubusercontent.com/bro4cvf-hash/agy-fast/main/install.sh)"
 ```
 
 **Windows（PowerShell）：**
 ```powershell
-irm https://raw.githubusercontent.com/INK-Q/agy-fast/main/install.ps1 | iex
-```
-
-**跨平台通用（透過 npm / `npx`）：**
-```bash
-npx -y agy-fast install
+$env:AGY_FAST_REPO = 'https://github.com/bro4cvf-hash/agy-fast.git'
+irm https://raw.githubusercontent.com/bro4cvf-hash/agy-fast/main/install.ps1 | iex
 ```
 
 > [!TIP]
-> **Desktop 2.0 / IDE 啟用提示：** 開啟 Antigravity 側邊欄的 **Customizations → Installed**，確認 `agy-fast` 已處於開啟狀態，然後開啟一個**新工作階段**即可啟用啟動快照鉤子與 MCP 工具。
+> **Desktop 2.0 / IDE 啟用提示：** 開啟 Antigravity 側邊欄的 **Customizations → Installed**，確認 `agy-fast` 已處於開啟狀態，然後開啟一個**新工作階段**即可啟用 `SessionStart`/`PreToolUse` 鉤子與 MCP 工具。
 >
 > **以無需審批模式啟動 `agy` CLI（可選）：** 如果希望在 CLI 中連續呼叫 `agy-fast` 等工具而不必每次手動確認審批，可使用官方參數啟動：
 >
@@ -71,42 +86,19 @@ npx -y agy-fast install
 > *（該參數會自動批准所有工具權限請求且不再彈窗詢問，建議僅在受信任的程式碼儲存庫中使用，或配合 `--sandbox` 一起啟用。）*
 
 <details>
-<summary>更多安裝方式（<code>npx</code> 獨立 MCP 服務、本機複製、直接複製至外掛目錄、<code>agy</code> 官方 CLI、按專案團隊共享、讓 Antigravity 自動安裝）</summary>
-
-#### 獨立純 MCP 服務（任意標準 MCP 用戶端）
-`agy-fast` 以 Antigravity 為一等公民（完整外掛含 `SessionStart` 鉤子、`rules/AGENTS.md` 與自動更新）；其他標準 MCP 用戶端也可透過 `npx` 直接掛載純 MCP Stdio 服務：
-
-```json
-{
-  "mcpServers": {
-    "agy-fast": {
-      "command": "npx",
-      "args": ["-y", "agy-fast", "mcp"]
-    }
-  }
-}
-```
-
-可選參數：傳入 `"--tools", "batch_search,quick_outline,run_checks"` 按需暴露工具子集，傳入 `"--schema-compat=minimal"` 配合嚴格 JSON Schema 子集宿主，或執行 `npx -y agy-fast mcp-config --rules` 輸出宿主無關的精簡路由規則。
-
-#### 本機複製安裝（跨平台通用）
-```bash
-git clone https://github.com/INK-Q/agy-fast.git
-cd agy-fast
-node scripts/install.mjs install
-```
+<summary>更多安裝方式（直接複製至外掛目錄、`agy` 官方 CLI、按專案團隊共享、獨立 MCP 服務、讓 Antigravity 自動安裝）</summary>
 
 #### 直接複製到 Antigravity 外掛目錄（無需腳本）
 Antigravity 會自動發現 `~/.gemini/config/plugins/` 下的外掛：
 
 ```bash
 # macOS / Linux
-git clone https://github.com/INK-Q/agy-fast.git ~/.gemini/config/plugins/agy-fast
+git clone https://github.com/bro4cvf-hash/agy-fast.git ~/.gemini/config/plugins/agy-fast
 ```
 
 ```powershell
 # Windows (PowerShell)
-git clone https://github.com/INK-Q/agy-fast.git "$env:USERPROFILE\.gemini\config\plugins\agy-fast"
+git clone https://github.com/bro4cvf-hash/agy-fast.git "$env:USERPROFILE\.gemini\config\plugins\agy-fast"
 ```
 
 #### 使用 `agy` 官方 CLI 安裝
@@ -121,10 +113,31 @@ agy plugin enable agy-fast
 node scripts/install.mjs install --project /path/to/your-repo
 ```
 
+#### 獨立純 MCP 服務（任意標準 MCP 用戶端）
+標準第三方 MCP 用戶端（Codex、Claude Code 等）可直接從本機複製掛載本分支的 MCP Stdio 服務：
+
+```json
+{
+  "mcpServers": {
+    "agy-fast": {
+      "command": "node",
+      "args": ["/path/to/agy-fast/dist/mcp-server.mjs"]
+    }
+  }
+}
+```
+
+或從本機複製產生設定與宿主無關的路由規則：
+```bash
+node scripts/install.mjs mcp-config --rules
+```
+
+可選參數：`--tools batch_search,quick_outline,run_checks`（按需暴露工具子集）與 `--schema-compat=minimal`（配合嚴格 JSON Schema 宿主）。
+
 #### 直接讓 Antigravity 自動安裝
 將以下指令直接傳送給 Antigravity：
 ```text
-請將 https://github.com/INK-Q/agy-fast.git 複製到 ~/.gemini/config/plugins/agy-fast，執行 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs doctor` 驗證可用性，並啟用 agy-fast 外掛。
+請將 https://github.com/bro4cvf-hash/agy-fast.git 複製到 ~/.gemini/config/plugins/agy-fast，執行 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs doctor` 驗證可用性，並啟用 agy-fast 外掛。
 ```
 
 </details>
@@ -159,6 +172,7 @@ node scripts/install.mjs install --project /path/to/your-repo
 | **原生外掛清單** | [`plugin.json`](plugin.json) | 符合官方規範的中繼資料，通過 `agy plugin validate --strict` 零警告驗證 |
 | **本機常駐 MCP 服務** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | 在本機常駐執行，在 `agy-fast_fast` 下以急載入（`"eager": true`）暴露 5 個強型別合併工具 |
 | **工作階段啟動快照鉤子** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | 僅在 `SessionStart` 執行一次（`~35–50 ms`，內建 `250 ms` 掃描熔斷與系統/使用者目錄黑名單），注入 `≤1.5 KB` 專案/Git/目錄快照 |
+| **前置批次強制鉤子** | [`hooks.json`](hooks.json) → [`dist/pre-tool-use.mjs`](dist/pre-tool-use.mjs) | 分支新增：`PreToolUse` 鉤子（比對 `edit_file\|write_file\|run_command\|swarm`），對可合併呼叫強制引導至 `apply_edits` / `run_checks`（失敗自動放行） |
 | **工具路由與衛生規則** | [`rules/AGENTS.md`](rules/AGENTS.md) | 約 `6.3 KB` 精簡路由規則，內聯參數簽名（支援自訂 `rules/AGENTS.local.md`，需帶 `trigger: always_on` frontmatter，更新與重新安裝自動保留） |
 | **背景更新檢查器** | [`dist/updater.mjs`](dist/updater.mjs) | 4 小時分離式背景檢查（**預設僅 `notify` 提醒**，按需顯式開啟 `auto` 並先執行暫存 MCP 冒煙驗證再原子替換） |
 | **離線基準測試工具** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | 本機解析 `transcript.jsonl` 並輸出單次指標或前後 A/B 比較 |
@@ -242,12 +256,12 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 > [!NOTE]
 > **Antigravity 急載入：** Antigravity 是一等外掛目標——`agy-fast` 為其提供 `hooks.json` 鉤子、`rules/AGENTS.md` 規則、安裝腳本與零延遲自動更新器。急載入模式下，宿主會為每次 `mcp_agy-fast_fast_*` 呼叫注入必填參數 `toolSummary`（詳見 [`rules/AGENTS.md` Rule 1](rules/AGENTS.md)）；該注入是 Antigravity 急載入行為——懶載入 `call_mcp_tool` 呼叫與獨立 MCP 宿主不受影響。請附帶該參數（一段簡短的呼叫目的說明），否則首輪呼叫會直接報 `missing property 'toolSummary'`。
 >
-> **標準 MCP 宿主（Codex、Claude Code 等）：** 透過 `npx -y agy-fast mcp`（或 `node <外掛目錄>/scripts/install.mjs mcp`）自助掛載同一服務，並透過 `npx -y agy-fast mcp-config --rules` 輸出宿主無關的路由規則（或參見「快速開始」中的獨立 MCP 小節）——無需手動接線 `dist/mcp-server.mjs`——並可選傳 `--tools`（工具子集）與/或 `--schema-compat=minimal`（配合嚴格 JSON Schema 子集宿主；執行階段驗證不受影響）。
+> **標準 MCP 宿主（Codex、Claude Code 等）：** 可透過本機複製中的 `node <外掛目錄>/scripts/install.mjs mcp` 直接掛載同一服務，或透過 `node <外掛目錄>/scripts/install.mjs mcp-config --rules` 輸出宿主無關的路由規則（參見「快速開始」中的獨立 MCP 小節），並可選傳 `--tools`（工具子集）與/或 `--schema-compat=minimal`（配合嚴格 JSON Schema 子集宿主；執行階段驗證不受影響）。
 
 ### 1. `batch_search` — 並行程式碼檢索、模糊路徑與唯讀 Git 查詢
-- **單次最多 20 條混合查詢**：支援 `text`、`regex`、`glob`、`fuzzy` 與唯讀 `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`），並支援按條傳入 `path` 跨目錄/跨儲存庫查詢。
-- **精細控制**：支援 `fileType`（如 `typescript`、`python`、`gdscript`）與 `glob` 過濾、`outputMode`（`content` | `files_with_matches` | `count`）、跨行匹配 `multiline: true`（此時 `count` 統計各檔案的匹配次數）、`type: "fuzzy"` 忽略大小寫模糊路徑查詢以及 `glob` 的 `sortBy: "mtime"` 最新修改優先排序。
-- **高容錯與內聯防磁碟溢寫**：優先呼叫 `rg`（缺失自動回退 Node.js），對常見 `glob` 誤傳（正則 `|` 與裸關鍵詞）自動修正並恢復，預設維持 `≤8.8 KB` UTF-8 內聯上限。
+- **單次最多 20 條混合查詢**（由 6 路有界並行池執行）：支援 `text`、`regex`、`glob`、`fuzzy` 與唯讀 `git`（`status`、`diff`、`log`、`show`、`branch`、`rev-parse`、`ls-files`、`blame`、`shortlog`、`describe`、`tag --list`、`remote -v`），並支援按條傳入 `path` 跨目錄/跨儲存庫查詢。
+- **精細控制**：支援 `fileType`（如 `typescript`、`python`、`gdscript`）、`glob` 過濾、`exclude` Glob 排除陣列（CLI `--exclude`）、`maxDepth`（`1..32`，CLI `--max-depth`）、`noIgnore`（CLI `--no-ignore`，除非顯式指定路徑否則仍略過 `.git`/`node_modules` 等高噪目錄）、`outputMode`（`content` | `files_with_matches` | `count`）、跨行匹配 `multiline: true`、`type: "fuzzy"` 模糊路徑查詢以及 `sortBy: "mtime"` 最新修改優先排序。
+- **高容錯與內聯防磁碟溢寫**：優先呼叫 `rg`（缺失自動回退 Node.js），顯式指定的檔案超過 2 MiB 時回傳略過警告，對常見 `glob` 誤傳自動修正並恢復，預設維持 `≤8.8 KB` UTF-8 內聯上限。
 
 ### 2. `apply_edits` — 原子多處/跨檔案編輯 + 內聯驗證
 - **單次最多 50 個檔案**：預設全記憶體預驗證後原子寫入（任意失配或重疊均不改動磁碟）；大批次可傳 `bestEffort: true` 按檔案原子提交成功項，並對失敗項自動回傳最相近程式碼行與行號漂移提示，便於精準重試。
@@ -261,7 +275,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 - **大綱與小切片合一**：支援同等 15 種格式符號大綱（支援單檔案廣度優先水填充分配），並可在同一次請求中順帶讀取少量小行段（總輸出維持 `≤8.8 KB` UTF-8 上限）；大段正文讀取自動引導至並行內建 `read_file`。
 
 ### 5. `run_checks` — 並行建置、規範檢查、測試與診斷執行器
-- **單次最多 12 條指令**：在受控的並行工作池（`concurrency: 1..8`）中並行執行獨立非互動指令，支援單條逾時強制終止（`1..150 s`，單次呼叫共享 `150 s` 預算以適配 Antigravity `180 s` MCP 上限）、ANSI 跳脫字元清理，並在 Windows 下自動透明解包針對白名單 CLI（`git`/`npm`/`node`/`rg`/`pytest`/`cargo` 等）的冗餘 `powershell -Command "..."` 包裝，免去 PowerShell 冷啟動開銷（PowerShell cmdlet、別名與管線完全原樣保留）。
+- **單次最多 12 條指令**：在受控的並行工作池（`concurrency: 1..8`）中並行執行獨立非互動指令，預設單條逾時 `120` s（`1..150 s`，單次呼叫共享 `150 s` 預算以適配 Antigravity `180 s` MCP 上限）、ANSI 跳脫字元清理；支援按指令或全域指定 `shell`（`auto` | `powershell` | `pwsh` | `cmd`，CLI `--shell`）。在 Windows `auto` 模式下，`.ps1` 腳本、PowerShell cmdlet/別名、多行腳本與前置 `&` 呼叫運算子自動透過 UTF-8 `-EncodedCommand`（`-NoLogo -NoProfile -NonInteractive`）執行，同時自動拆解針對標準二進位檔（`git`/`npm`/`node`/`rg`/`pytest`/`cargo` 等）的冗餘 `powershell -Command "..."` 包裝。
 - **頭尾折疊（Head-Tail）雙輸出模式**：預設 `compact` 模式將通過項折疊為 1 行摘要、超長失敗日誌採用**頭尾折疊**（同時保留第一個根因錯誤與末尾測試彙總/堆疊尾部）；`full` 模式在 `≤8.8 KB` 預算內保留標準輸出，超限時同樣採用頭尾折疊。
 
 <details>
@@ -299,14 +313,12 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | 操作 | 指令 |
 | :--- | :--- |
 | **健康檢查** *（Node 版本、`rg`、MCP 即時握手、`SessionStart` 延遲、嚴格清單驗證、唯讀本機儲存盤點）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs doctor` |
+| **檢查 / 套用分支更新** *（設 `AGY_FAST_REPO` 追蹤本分支）* | `AGY_FAST_REPO=https://github.com/bro4cvf-hash/agy-fast.git node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --channel main` |
 | **僅檢查更新** *（不修改檔案）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --check` |
-| **立即更新並自檢** *（先暫存冒煙驗證再替換）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update` |
-| **互動式更新 / 略過指定版本** *（`[y]es/[n]o/[s]kip`，傳 `none` 清除）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs update --prompt` *（或 `update --skip-version <ver\|none>`）* |
 | **設定自動更新策略** *（`auto` \| `notify` \| `off`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --auto-update notify --interval 24` |
 | **切換 MCP 載入模式 / 編輯參數格式** *（`--tool-loading eager\|lazy`、`--edits-format auto\|array\|string`，自動更新保留）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs config --tool-loading lazy` *（或 `config --edits-format array`）* |
 | **CLI 直調模式** *（供 Swarm Worker 及無 MCP 環境透過 `run_command` 呼叫）* | `node ~/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs --cli <search\|outline\|slice\|edit\|check>` |
-| **獨立 MCP Stdio 服務** *（供標準 MCP 用戶端掛載；透傳 `--tools`、`--schema-compat=minimal`、`--cli`）* | `npx -y agy-fast mcp` *（或 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp`）* |
-| **產生 MCP 設定 / 通用規則** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `npx -y agy-fast mcp-config --rules` *（或 `node .../scripts/install.mjs mcp-config`）* |
+| **產生 MCP 設定 / 通用規則** *（`--host mcp-only\|json\|generic\|antigravity`、`--tools`、`--rules`）* | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs mcp-config --rules` |
 | **一鍵乾淨解除安裝** | `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` |
 
 > 在本機複製目錄中，也可直接使用 `./install.sh <子指令>`（macOS/Linux）或 `.\install.ps1 <子指令>`（Windows）執行相同的外掛管理子指令（`doctor`、`update`、`config`、`uninstall`）。
@@ -335,6 +347,8 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | `AGY_FAST_HOST` | 如 `cli@1.5.14`、`ide@2.7.0`、`desktop@2.34.0` | 手動覆蓋自動探測到的 Antigravity 宿主端型別與版本 |
 | `AGY_FAST_TOOLS` | 逗號分隔工具名 *（預設全部 5 個）* | 僅暴露指定的 MCP 工具子集（亦支援 `--tools <列表>`；如 `batch_search,quick_outline,read_slices` 純唯讀模式） |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *（預設）* \| `minimal` | 從 `tools/list` 剝離數值/陣列範圍約束關鍵字（`minimum`/`maximum`/`minItems`/`maxItems`），配合嚴格 JSON Schema 子集宿主（亦支援 `--schema-compat=minimal`，執行階段驗證不受影響） |
+| `AGY_FAST_ENFORCE` | `1` *（預設）* \| `off` \| `0` \| `false` \| `disabled` | 開啟或關閉 `PreToolUse` 批次強制守衛鉤子（`dist/pre-tool-use.mjs`） |
+| `AGY_FAST_HOOK_STATE_DIR` | 目錄路徑 *（預設 `<os.tmpdir()>/agy-fast-pretool`）* | 覆蓋 `PreToolUse` 每工作階段步進狀態檔案的儲存目錄 |
 
 **更新生效提示：** 新版 `rules/AGENTS.md` 與 `dist/session-start.mjs` 在下一次開啟新工作階段時自動生效；Antigravity Desktop 2.0 / IDE 若需立即重新整理常駐 MCP 伺服器，重新載入視窗或重啟一次即可。
 
@@ -347,7 +361,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 - **防 Tag 劫持、`SHA256SUMS.txt` 驗證與 SLSA 建置溯源（`v0.3.4+`）**：背景更新檢查預設 **`notify` 僅提醒**（`auto` 需顯式開啟，`off` 可完全關閉聯網檢查）並顯示目標 commit SHA 與 GitHub compare diff 連結；更新器剝離 annotated tag（`^{}`）並持久化 `knownTagCommits` 硬攔截同版本 tag 劫持／force re-tag（含 `--force`），複製後 fail-closed 核驗 `HEAD` 並以常數時間 `timingSafeEqual` 驗證 Release `SHA256SUMS.txt` 摘要（跨平台強制 LF 檢出，支援 `AGY_FAST_REQUIRE_CHECKSUMS=1` 強制模式）；CI／Release 工作流程將全部 Action 鎖定為 40 位元 commit SHA 並自動發布 SLSA 建置溯源證明（`actions/attest-build-provenance`）。
 - **最小權限純唯讀與專案級隔離**：隨時可透過 `--tools batch_search,quick_outline,read_slices`（或 `AGY_FAST_TOOLS`）將 MCP 伺服器收斂為純唯讀工具集，或以 `--project` 僅在指定儲存庫啟用。
 - **不篡改安全與程式檔案**：不修改用戶端程式檔案，不繞過、不停用任何內建安全評估機制或認證流程。
-- **零每步阻塞鉤子與失敗放行啟動**：不註冊 `PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation` 或 `Stop` 鉤子；`SessionStart` 遇到不可讀目錄或異常輸入時回傳 `{}` 並正常退出，絕不阻斷工作階段啟動。
+- **失敗放行鉤子與純本機執行**：`SessionStart` 與 `PreToolUse` 鉤子在遇到不可讀目錄或異常輸入時均安全放行（回傳 `{}` 或 `{"decision":"allow"}`），絕不卡死工作階段；全部 MCP 工具與基準測試均在本機執行，無程式碼或軌跡外傳。
 - **本機優先、零執行階段依賴與 2 分鐘獨立自查**：全部 MCP 工具與基準測試均在本機離線執行，零程式碼或日誌上傳且零執行階段 `dependencies`；預建置 `dist/*.mjs` 不混淆且可由 `src/` 逐位元組重現。完整 2 分鐘獨立審計指南見 [`SECURITY.md`](SECURITY.md)（`npm run build && git diff --exit-code -- dist/`、`SHA256SUMS.txt` 與 `gh attestation verify`）。
 
 ## 常見問題
@@ -370,7 +384,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 不會，兩者是互補的混合協作模式。Antigravity 內建 `read_file` 屬於本機白名單放行（`~7 ms`、單次 `46 KB / 800 行`、無需遠端/安全驗證），因此單檔案 `<=800` 行與已知行段仍直接並行使用內建 `read_file`；而批次搜尋、超大/多檔案大綱擷取、跨檔案/多處原子編輯（含 `verify`）以及並行檢查則交由 `agy-fast` 合併執行。
 
 ### `agy-fast` 會觸發自訂 Agent 4x 扣額或增加背景安全複審開銷嗎？為什麼極小任務沒呼叫 MCP 工具？
-- **不觸發 4x 自訂 Agent 扣額**：`agy-fast` **不含任何自訂 Agent**（`agents 0`），僅提供 5 個 MCP 工具、零審查的 `SessionStart` 鉤子與路由規則。
+- **不觸發 4x 自訂 Agent 扣額**：`agy-fast` **不含任何自訂 Agent**（`agents 0`），僅提供 5 個 MCP 工具、`SessionStart`/`PreToolUse` 鉤子與路由規則。
 - **將序列安全審查壓成 `1/N`（適用 Antigravity Desktop `v2.35–v2.36` / CLI `v1.5.x`）**：Antigravity 採用三級串聯安全審核（第一層本機白名單 `agy_tool_safety` `~15 µs` → 第二層雲端輕量 LLM `sir_flash_lite` `~1.1–1.5 s` → 高風險升級第三層 `severe_internal_risks_agy` `~5–6 s`）。內建 `read_file` 命中第一層本機白名單（0 次雲端審核），而**官方內建寫入／代理工具（`edit_file` / `write_file` / `webview_browser` / `invoke_subagent`）與 MCP 工具一樣**均在第一層標記為 `unsupported_tool` 並由第二層 `sir_flash_lite` 完整解析參數語意後放行。`agy-fast` 將 N 次編輯／檢查合併為 1 次 `apply_edits` 或 `run_checks`，同步將延遲、雲端審查次數與升級第三層風險壓成 `1/N`。完整脫敏實測見 [`docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md`](docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md)。
 - **小任務 vs 多檔案任務**：在僅 1–2 個檔案、5–6 次工具呼叫的極小任務裡，規則會主動留在免審 `read_file` 與原生單條工具上，主要靠 `SessionStart` 快照與並行讀取提速；多檔案、多查詢或跨處修改工作階段才會自動啟動 MCP 批次處理。
 
@@ -391,7 +405,7 @@ Override Rule 3: Always allow direct image reads in the main session for UI/desi
 同時支援 **Antigravity CLI（`agy`）**、**Antigravity Desktop 2.0** 與 **Antigravity IDE**，相容 **macOS、Linux 與 Windows**。僅需 **Node.js >= 20** 且零執行階段依賴（可選安裝 `ripgrep`/`rg`，缺失時自動回退純 Node.js）。
 
 ### `agy-fast` 會向外部上傳程式碼或工作階段日誌嗎？
-不會。全部 5 個 MCP 工具、`SessionStart` 快照以及離線基準測試均 100% 在本機執行。唯一的可選外網動作是預設僅提醒（`notify`）的背景更新檢查，每 4 小時檢查一次 GitHub 公開 Release 標籤（除非手動執行 `update` 或顯式開啟 `config --auto-update auto`，絕不更動本機檔案），也可隨時透過 `config --auto-update off` 或 `AGY_FAST_AUTO_UPDATE=off` 完全關閉。
+不會。全部 5 個 MCP 工具、`SessionStart`/`PreToolUse` 鉤子以及離線基準測試均 100% 在本機執行。唯一的可選外網動作是預設僅提醒（`notify`）的背景更新檢查，每 4 小時檢查一次 GitHub 公開 Release 標籤（除非手動執行 `update` 或顯式開啟 `config --auto-update auto`，絕不更動本機檔案），也可隨時透過 `config --auto-update off` 或 `AGY_FAST_AUTO_UPDATE=off` 完全關閉。
 
 ### 如何驗證本機加速效果或徹底解除安裝？
 執行 `node dist/benchmark.mjs analyze --local --split-usage` 即可純離線統計本機日誌的前後比較。隨時可執行 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` 一鍵乾淨解除安裝。
@@ -449,25 +463,20 @@ npm run bench:stress # 執行 11 場景端對端壓測與效能基準套件（�
 npm run validate    # 執行 `agy plugin validate --strict .`
 ```
 
-## MCP 目錄收錄
-
-<a href="https://glama.ai/mcp/servers/INK-Q/agy-fast">
-  <img width="380" src="https://glama.ai/mcp/servers/INK-Q/agy-fast/badge" alt="agy-fast MCP server on Glama" />
-</a>
-
 ## Star History
 
-<a href="https://www.star-history.com/#INK-Q/agy-fast&Date">
+<a href="https://www.star-history.com/#bro4cvf-hash/agy-fast&Date">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=INK-Q/agy-fast&type=Date&theme=dark" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=INK-Q/agy-fast&type=Date" />
-    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=INK-Q/agy-fast&type=Date" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=bro4cvf-hash/agy-fast&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=bro4cvf-hash/agy-fast&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=bro4cvf-hash/agy-fast&type=Date" />
   </picture>
 </a>
 
-## 開源協議
+## 上游致謝與開源協議
 
-[MIT](LICENSE)
+- **上游專案**：[`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast)（作者 [inkwhite](https://github.com/INK-Q) 及貢獻者）——上游版本歷史見 [CHANGELOG.md](CHANGELOG.md)，實證分析報告見 [`docs/ANALYSIS_REPORT.zh-CN.md`](docs/ANALYSIS_REPORT.zh-CN.md) 與 [`docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md`](docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md)。
+- **開源協議**：[MIT](LICENSE)
 
 ## 致謝
 

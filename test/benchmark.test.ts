@@ -2928,4 +2928,79 @@ describe("benchmark analyzer & CLI", () => {
     assert.equal(qaOnly.activeTimeSec, 0);
     assert.equal(qaOnly.effectiveTps, 0);
   });
+
+  it("parses --exclude, --max-depth, and --shell CLI flags accurately without overcounting logical ops", () => {
+    const steps: TranscriptStep[] = [
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-01T10:00:00Z",
+        output_tokens: 200,
+        tool_calls: [
+          {
+            id: "s1",
+            name: "run_command",
+            args: {
+              CommandLine:
+                'node "/p/dist/mcp-server.mjs" --cli search --exclude "*.test.ts" --max-depth 2 --text foo',
+            },
+          },
+          {
+            id: "s2",
+            name: "run_command",
+            args: {
+              CommandLine:
+                'agy-fast-mcp --cli search --exclude=dist/** --max-depth=3 --text foo -r bar',
+            },
+          },
+          {
+            id: "c1",
+            name: "run_command",
+            args: {
+              CommandLine: 'node "/p/dist/mcp-server.mjs" --cli check --shell pwsh "npm test"',
+            },
+          },
+          {
+            id: "c2",
+            name: "run_command",
+            args: {
+              CommandLine:
+                'agy-fast-mcp --cli check --shell=powershell "npm run typecheck" "npm test"',
+            },
+          },
+          {
+            id: "c3",
+            name: "run_command",
+            args: {
+              CommandLine: 'agy-fast-mcp --cli check --shell cmd --full "npm test"',
+            },
+          },
+          {
+            id: "c4",
+            name: "run_command",
+            args: {
+              CommandLine:
+                'agy-fast-mcp --cli check --shell pwsh --json \'["npm test","npm run build"]\'',
+            },
+          },
+        ],
+      },
+      { type: "GENERIC", tool_call_id: "s1", created_at: "2026-12-01T10:00:01Z", content: "ok" },
+      { type: "GENERIC", tool_call_id: "s2", created_at: "2026-12-01T10:00:02Z", content: "ok" },
+      { type: "GENERIC", tool_call_id: "c1", created_at: "2026-12-01T10:00:03Z", content: "ok" },
+      { type: "GENERIC", tool_call_id: "c2", created_at: "2026-12-01T10:00:04Z", content: "ok" },
+      { type: "GENERIC", tool_call_id: "c3", created_at: "2026-12-01T10:00:05Z", content: "ok" },
+      { type: "GENERIC", tool_call_id: "c4", created_at: "2026-12-01T10:00:06Z", content: "ok" },
+    ];
+
+    const m = analyzeTranscriptSessions([steps]);
+    assert.equal(m.agyCliCalls, 6);
+    assert.equal(m.agyFastToolCalls.batch_search, 2);
+    assert.equal(m.agyFastToolCalls.run_checks, 4);
+    // 1 + 2 (search) + 1 + 2 + 1 + 2 (check) = 9 logical ops
+    assert.equal(m.agyFastLogicalOps, 9);
+    // Only c1 and c3 are single-command check calls (c2 and c4 have 2 commands)
+    assert.equal(m.runChecksSingleCommandCalls, 2);
+    // Only c3 has --full
+    assert.equal(m.runChecksFullModeCalls, 1);
+  });
 });

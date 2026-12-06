@@ -2242,6 +2242,7 @@ describe("batch_search", () => {
               },
             ],
           },
+          { forceNodeFallback: true },
         );
         assert.equal(pruneRes.isError, false);
         assert.match(pruneRes.text, /src\/api\/app\.ts/);
@@ -2288,20 +2289,26 @@ describe("batch_search", () => {
       };
       try {
         // 3 dirs total (root, proxy, scripts) -> single walk uses exactly 3 readdir calls (not 6)
-        const bareRes = await runBatchSearch({
-          cwd: dir,
-          queries: [{ type: "glob", pattern: "proxy" }],
-        });
+        const bareRes = await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [{ type: "glob", pattern: "proxy" }],
+          },
+          { forceNodeFallback: true },
+        );
         assert.equal(bareRes.isError, false);
         assert.match(bareRes.text, /proxy\/network\.ts/);
         assert.match(bareRes.text, /showing case-insensitive path matches for "\*proxy\*"/);
         assert.equal(readdirCalls, 3);
 
         readdirCalls = 0;
-        const altRes = await runBatchSearch({
-          cwd: dir,
-          queries: [{ type: "glob", pattern: "smoke|missing" }],
-        });
+        const altRes = await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [{ type: "glob", pattern: "smoke|missing" }],
+          },
+          { forceNodeFallback: true },
+        );
         assert.equal(altRes.isError, false);
         assert.match(altRes.text, /scripts\/live-smoke\.ts/);
         assert.match(altRes.text, /auto-expanded regex '\|'/);
@@ -2493,6 +2500,226 @@ describe("batch_search", () => {
       const multiRes = await runBatchSearch({ cwd: dir, queries: multiQueries });
       assert.equal(multiRes.isError, false);
       assert.equal(multiRes.text.split("\n\n").length, 8);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accelerates glob via rg --files, stops glob fallback early at scanLimit, caps multiline rg, shares intra-batch dir cache, and matches summary parity", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-wave5-"));
+    try {
+      execFileSync("git", ["init", "-q"], { cwd: dir });
+      await fs.writeFile(path.join(dir, ".gitignore"), "ignored-dir/\n", "utf8");
+      await fs.mkdir(path.join(dir, "ignored-dir"), { recursive: true });
+      await fs.writeFile(path.join(dir, "ignored-dir", "skip.ts"), "export const x = 1;\n", "utf8");
+
+      await fs.mkdir(path.join(dir, "src"), { recursive: true });
+      await fs.writeFile(path.join(dir, "src", "alpha.ts"), "alpha\r\nbeta\r\nalpha\r\nbeta", "utf8");
+      await fs.writeFile(path.join(dir, "src", "beta.ts"), "only one\n\nline", "utf8");
+      await fs.writeFile(path.join(dir, ".env.test"), "ENV_VAL=1\n", "utf8");
+      await fs.utimes(path.join(dir, "src", "alpha.ts"), 1000, 1000);
+      await fs.utimes(path.join(dir, "src", "beta.ts"), 2000, 2000);
+
+      // Build 30 directories with proxy-matching files for fallback early-stop & cache tests
+      for (let i = 0; i < 30; i++) {
+        const sub = path.join(dir, "bulk", `d${String(i).padStart(2, "0")}`);
+        await fs.mkdir(sub, { recursive: true });
+        for (let j = 0; j < 4; j++) {
+          await fs.writeFile(path.join(sub, `proxy_${i}_${j}.ts`), `export const p = ${i};\n`, "utf8");
+        }
+      }
+
+      // 1. Glob uses rg --files fast path (0 fs.readdir calls when rg is available)
+      const origReaddir = fs.readdir as (...args: unknown[]) => Promise<unknown>;
+      let readdirCalls = 0;
+      (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = async (
+        ...args: unknown[]
+      ) => {
+        readdirCalls++;
+        return await origReaddir(...args);
+      };
+      try {
+        const rgGlobRes = await runBatchSearch({
+          cwd: dir,
+          queries: [
+            { type: "glob", pattern: "src/*.ts", sortBy: "mtime", maxResults: 1 },
+            { type: "glob", pattern: "**/*.ts", maxDepth: 2 },
+            { type: "glob", pattern: ".env.*" },
+            { type: "glob", pattern: "**/*.ts", noIgnore: true, path: "ignored-dir" },
+          ],
+        });
+        assert.equal(rgGlobRes.isError, false, rgGlobRes.text);
+        if (await isRipgrepAvailable()) {
+          assert.equal(readdirCalls, 0);
+        }
+        const [mtimeSec, depthSec, hiddenSec, noIgnSec] = rgGlobRes.text.split("\n\n");
+        assert.match(mtimeSec!, /src\/beta\.ts/);
+        assert.match(depthSec!, /src\/alpha\.ts/);
+        assert.doesNotMatch(depthSec!, /bulk\/d00/);
+        assert.doesNotMatch(depthSec!, /ignored-dir/);
+        assert.match(hiddenSec!, /\.env\.test/);
+        assert.match(noIgnSec!, /ignored-dir\/skip\.ts/);
+
+        // 2. buildGlobFallbackPlan stops walking immediately when fallbackFiles hits scanLimit
+        // maxResults: 1 -> scanLimit = max(2, min(600, 6)) = 6; 120 proxy_* files across 30 dirs
+        readdirCalls = 0;
+        const earlyStopRes = await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [{ type: "glob", pattern: "proxy", maxResults: 1 }],
+          },
+          { forceNodeFallback: true },
+        );
+        assert.equal(earlyStopRes.isError, false, earlyStopRes.text);
+        assert.match(earlyStopRes.text, /truncated at 1 of 6\+ files/);
+        assert.doesNotMatch(earlyStopRes.text, /scan budget reached/);
+        assert.ok(readdirCalls < 15, `Expected early walk stop (<15 readdirs), got ${readdirCalls}`);
+
+        // 3. Shared intra-batch directory cache across glob, fuzzy, and Node queries
+        readdirCalls = 0;
+        const cachedNodeRes = await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [
+              { type: "glob", pattern: "**/*.ts", maxResults: 200 },
+              { type: "fuzzy", pattern: "alpha" },
+              { type: "text", pattern: "only one" },
+              { type: "text", pattern: "alpha", outputMode: "count" },
+              { type: "text", pattern: "alpha", outputMode: "files_with_matches" },
+            ],
+          },
+          { forceNodeFallback: true },
+        );
+        assert.equal(cachedNodeRes.isError, false, cachedNodeRes.text);
+        const firstBatchReads = readdirCalls;
+
+        // Running a single glob alone gives the baseline directory count for one walk
+        readdirCalls = 0;
+        await runBatchSearch(
+          {
+            cwd: dir,
+            queries: [{ type: "glob", pattern: "**/*.ts" }],
+          },
+          { forceNodeFallback: true },
+        );
+        assert.equal(firstBatchReads, readdirCalls);
+
+        const [cGlob, cFuzzy, cText, cCount, cFiles] = cachedNodeRes.text.split("\n\n");
+        assert.match(cGlob!, /src\/alpha\.ts/);
+        assert.match(cFuzzy!, /src\/alpha\.ts/);
+        assert.match(cText!, /src\/beta\.ts/);
+        assert.match(cCount!, /src\/alpha\.ts: 2 matching lines/);
+        assert.match(cFiles!, /src\/alpha\.ts/);
+      } finally {
+        (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = origReaddir;
+      }
+
+      // 4. Multiline rg per-file cap and single-pass parity with Node fallback
+      const manyMultiLines = Array.from({ length: 80 }, (_, i) => `START_${i}\nEND_${i}`).join("\n") + "\n";
+      await fs.writeFile(path.join(dir, "src", "multi-cap.ts"), manyMultiLines, "utf8");
+      const multiCapQueries = [
+        { type: "regex" as const, pattern: "START_\\d+\\nEND_\\d+", multiline: true, maxResults: 3 },
+        { type: "text" as const, pattern: "alpha", outputMode: "count" as const },
+        { type: "text" as const, pattern: "alpha", outputMode: "files_with_matches" as const },
+      ];
+      const rgMultiRes = await runBatchSearch({ cwd: dir, queries: multiCapQueries });
+      const nodeMultiRes = await runBatchSearch(
+        { cwd: dir, queries: multiCapQueries },
+        { forceNodeFallback: true },
+      );
+      assert.equal(rgMultiRes.isError, false, rgMultiRes.text);
+      assert.equal(rgMultiRes.text, nodeMultiRes.text);
+      assert.match(rgMultiRes.text, /truncated at 3 matches/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports includeDirs and onlyDirs on glob queries across depths, filters, excludes, and cache isolation", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-glob-dirs-"));
+    try {
+      await fs.mkdir(path.join(dir, "projects", "alpha", "deep"), { recursive: true });
+      await fs.mkdir(path.join(dir, "projects", "beta"), { recursive: true });
+      await fs.mkdir(path.join(dir, ".secret-dir"), { recursive: true });
+      await fs.writeFile(path.join(dir, "root.mp4"), "root\n", "utf8");
+      await fs.writeFile(path.join(dir, "projects", "clip.mp4"), "clip\n", "utf8");
+      await fs.writeFile(path.join(dir, "projects", "alpha", "deep", "leaf.mp4"), "leaf\n", "utf8");
+
+      // 1. maxDepth=1 with includeDirs vs onlyDirs vs default (files-only)
+      const depth1Res = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "glob", pattern: "*", maxDepth: 1 },
+          { type: "glob", pattern: "*", maxDepth: 1, includeDirs: true },
+          { type: "glob", pattern: "*", maxDepth: 1, onlyDirs: true },
+        ],
+      });
+      assert.equal(depth1Res.isError, false, depth1Res.text);
+      const [filesOnly, bothEntries, dirsOnly] = depth1Res.text.split("\n\n");
+      assert.deepEqual(filesOnly!.split("\n").slice(1), ["root.mp4"]);
+      assert.deepEqual(bothEntries!.split("\n").slice(1), ["projects/", "root.mp4"]);
+      assert.deepEqual(dirsOnly!.split("\n").slice(1), ["projects/"]);
+
+      // 2. Trailing-slash glob pattern "*/" and nested prefix "projects/*" with onlyDirs, plus excludes & hidden dirs
+      const scopedRes = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "glob", pattern: "*/", onlyDirs: true },
+          { type: "glob", pattern: "projects/*", onlyDirs: true, exclude: ["projects/beta"] },
+          { type: "glob", pattern: ".*", maxDepth: 1, onlyDirs: true },
+          { type: "glob", pattern: "*", path: "root.mp4", onlyDirs: true },
+          { type: "glob", pattern: "*", maxDepth: 2, onlyDirs: true, sortBy: "mtime" },
+        ],
+      });
+      assert.equal(scopedRes.isError, false, scopedRes.text);
+      const [slashDirs, projSubdirs, hiddenDirs, fileTargetDirs, mtimeDirs] =
+        scopedRes.text.split("\n\n");
+      assert.deepEqual(slashDirs!.split("\n").slice(1), ["projects/"]);
+      assert.deepEqual(projSubdirs!.split("\n").slice(1), ["projects/alpha/"]);
+      assert.deepEqual(hiddenDirs!.split("\n").slice(1), [".secret-dir/"]);
+      assert.deepEqual(fileTargetDirs!.split("\n").slice(1), ["(no directories matched)"]);
+      assert.ok(mtimeDirs!.includes("projects/alpha/"));
+
+      // 3. Cache isolation: files-only and onlyDirs in same batch do not cross-contaminate, and two onlyDirs share one walk
+      const origReaddir = fs.readdir as (...args: unknown[]) => Promise<unknown>;
+      let readdirCalls = 0;
+      (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = async (
+        ...args: unknown[]
+      ) => {
+        readdirCalls++;
+        return await origReaddir(...args);
+      };
+      try {
+        const isolated = await runBatchSearch({
+          cwd: dir,
+          queries: [
+            { type: "glob", pattern: "*", maxDepth: 1 },
+            { type: "glob", pattern: "*", maxDepth: 1, onlyDirs: true },
+            { type: "glob", pattern: "p*", maxDepth: 1, onlyDirs: true },
+          ],
+        });
+        assert.equal(isolated.isError, false, isolated.text);
+        const [isoFiles, isoDirs1, isoDirs2] = isolated.text.split("\n\n");
+        assert.deepEqual(isoFiles!.split("\n").slice(1), ["root.mp4"]);
+        assert.deepEqual(isoDirs1!.split("\n").slice(1), ["projects/"]);
+        assert.deepEqual(isoDirs2!.split("\n").slice(1), ["projects/"]);
+        assert.equal(readdirCalls, 1, "Expected two onlyDirs queries at same root/depth to share 1 readdir");
+      } finally {
+        (fs as unknown as { readdir: (...args: unknown[]) => Promise<unknown> }).readdir = origReaddir;
+      }
+
+      // 4. Non-boolean includeDirs / onlyDirs fail query validation cleanly
+      const invalidFlags = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { type: "glob", pattern: "*", includeDirs: "yes" as unknown as boolean },
+          { type: "glob", pattern: "*", onlyDirs: 1 as unknown as boolean },
+        ],
+      });
+      assert.equal(invalidFlags.isError, false);
+      const [badInc, badOnly] = invalidFlags.text.split("\n\n");
+      assert.match(badInc!, /ERROR: 'includeDirs' must be a boolean/);
+      assert.match(badOnly!, /ERROR: 'onlyDirs' must be a boolean/);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

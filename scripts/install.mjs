@@ -6,17 +6,24 @@ import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  UPDATER_RUNTIME_FILES,
+  UPDATER_OPTIONAL_FILES,
+  EAGER_MCP_TOOLS,
+  DEFAULT_REPO_URL,
+  getHomeDir,
+  getUpdaterStatePath,
+  canonicalizeExistingPath,
+  toComparePath,
+  syncRuntimeFilesAtomically,
+  applyToolLoadingToMcpConfig,
+  parseToolLoadingMode,
+} from "../dist/updater.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const PLUGIN_NAME = "agy-fast";
-const EXPECTED_MCP_TOOLS = [
-  "batch_search",
-  "apply_edits",
-  "read_slices",
-  "quick_outline",
-  "run_checks",
-];
+const EXPECTED_MCP_TOOLS = EAGER_MCP_TOOLS;
 const SUPPORTED_MCP_CONFIG_HOSTS = [
   "mcp-only",
   "json",
@@ -31,49 +38,8 @@ const BIN_SHIM_SPECS = [
   { name: "agy-fast-mcp", relTarget: path.join("dist", "mcp-server.mjs") },
 ];
 
-const RUNTIME_FILES = [
-  "plugin.json",
-  "mcp_config.json",
-  "hooks.json",
-  "rules/AGENTS.md",
-  "assets/logo.svg",
-  "dist/mcp-server.mjs",
-  "dist/session-start.mjs",
-  "dist/session-stop.mjs",
-  "dist/benchmark.mjs",
-  "dist/updater.mjs",
-  "scripts/install.mjs",
-  "LICENSE",
-];
-
-const OPTIONAL_DOC_FILES = [
-  "assets/logo-light.svg",
-  "assets/logo-dark.svg",
-  "assets/architecture-light.svg",
-  "assets/architecture-dark.svg",
-  "assets/architecture-zh-light.svg",
-  "assets/architecture-zh-dark.svg",
-  "README.md",
-  "README.zh-CN.md",
-  "README.zh-TW.md",
-  "README.ja.md",
-  "CHANGELOG.md",
-  "docs/ANALYSIS_REPORT.md",
-  "docs/ANALYSIS_REPORT.zh-CN.md",
-  "docs/SAFETY_MONITOR_ANALYSIS.md",
-  "docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md",
-];
-
-function getHomeDir() {
-  if (process.platform === "win32") {
-    const driveHome =
-      process.env.HOMEDRIVE && process.env.HOMEPATH
-        ? `${process.env.HOMEDRIVE}${process.env.HOMEPATH}`
-        : "";
-    return process.env.USERPROFILE || driveHome || process.env.HOME || os.homedir();
-  }
-  return process.env.HOME || process.env.USERPROFILE || os.homedir();
-}
+const RUNTIME_FILES = UPDATER_RUNTIME_FILES;
+const OPTIONAL_DOC_FILES = UPDATER_OPTIONAL_FILES;
 
 function compareSemverSimple(a, b) {
   const pa = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(String(a || "").trim());
@@ -98,23 +64,9 @@ function getUpdaterCacheDir() {
     : path.join(getHomeDir(), ".gemini", "cache", PLUGIN_NAME);
 }
 
-async function getUpdaterStatePath(targetDir) {
-  const custom = process.env.AGY_FAST_CACHE_DIR?.trim();
-  const cacheDir = getUpdaterCacheDir();
-  if (custom || !targetDir || !String(targetDir).trim()) {
-    return path.join(cacheDir, "update-state.json");
-  }
-  const canonTarget = toComparePath(await canonicalizeExistingPath(targetDir));
-  const canonDefault = toComparePath(await canonicalizeExistingPath(getGlobalPluginDir()));
-  if (canonTarget === canonDefault) {
-    return path.join(cacheDir, "update-state.json");
-  }
-  const installKey = crypto
-    .createHash("sha256")
-    .update(canonTarget)
-    .digest("hex")
-    .slice(0, 16);
-  return path.join(cacheDir, "installs", installKey, "update-state.json");
+function getHookStateDir() {
+  const custom = process.env.AGY_FAST_HOOK_STATE_DIR?.trim();
+  return custom ? path.resolve(custom) : path.join(os.tmpdir(), "agy-fast-pretool");
 }
 
 async function readJsonSafe(filePath) {
@@ -175,6 +127,7 @@ function parseArgs(argv) {
   let printRules = false;
   let binShim = false;
   let binShimDir = "";
+  let purge = false;
 
   const positional = [];
   for (let i = 0; i < args.length; i++) {
@@ -300,6 +253,8 @@ function parseArgs(argv) {
       if (!a.startsWith("--bin-shim-dir=")) i++;
       binShimDir = path.resolve(expandHomePrefix(next.trim()));
       binShim = true;
+    } else if (a === "--purge") {
+      purge = true;
     } else if (a === "--target") {
       const next = args[i + 1];
       if (!next || next.startsWith("-")) {
@@ -362,6 +317,7 @@ function parseArgs(argv) {
     printRules,
     binShim,
     binShimDir,
+    purge,
   };
 }
 
@@ -387,6 +343,7 @@ Options:
   --link                        Create a symlink to this repository (dev mode)
   --bin-shim                    (install/update) Expose agy-fast & agy-fast-mcp in an existing user PATH dir (e.g. ~/.local/bin)
   --bin-shim-dir <dir>          Install, inspect, or remove bin shims in <dir> (implies --bin-shim)
+  --purge                       (uninstall) Also remove updater cache/state, hook state, and cache artifacts
   --no-enable                   Skip running 'agy plugin enable agy-fast'
   --no-acp                      Skip syncing isolated T3 Code ACP / GEMINI_HOME profiles
   --check                       (update) Check for newer versions without applying
@@ -1047,8 +1004,83 @@ async function installBinShims(resolvedPluginDir, opts) {
   return { attempted: true, binDir, onPath, installed, skipped };
 }
 
+async function readRecordedBinShimDirs() {
+  const cfg = await readJsonSafe(path.join(getUpdaterCacheDir(), "config.json"));
+  if (!Array.isArray(cfg?.binShimDirs)) return [];
+  return cfg.binShimDirs
+    .filter((entry) => typeof entry === "string" && entry.trim())
+    .map((entry) => path.resolve(expandHomePrefix(entry.trim())));
+}
+
+async function deduplicateBinDirs(dirs) {
+  const seen = new Set();
+  const unique = [];
+  for (const dir of dirs) {
+    const resolved = path.resolve(dir);
+    const cmp = toComparePath(await canonicalizeExistingPath(resolved));
+    if (!seen.has(cmp)) {
+      seen.add(cmp);
+      unique.push(resolved);
+    }
+  }
+  return unique;
+}
+
+async function recordBinShimDir(binDir) {
+  if (!binDir) return;
+  const existingDirs = await readRecordedBinShimDirs();
+  const next = await deduplicateBinDirs([...existingDirs, binDir]);
+  await writeUpdaterConfigFile({ binShimDirs: next });
+}
+
+async function pruneRecordedBinShimDirs() {
+  const cfgPath = path.join(getUpdaterCacheDir(), "config.json");
+  const cfg = await readJsonSafe(cfgPath);
+  if (!cfg || !Array.isArray(cfg.binShimDirs)) return;
+  const kept = [];
+  for (const entry of cfg.binShimDirs) {
+    if (typeof entry !== "string" || !entry.trim()) continue;
+    const dir = path.resolve(expandHomePrefix(entry.trim()));
+    if (!(await isDirSafe(dir))) continue;
+    let hasOwned = false;
+    for (const spec of BIN_SHIM_SPECS) {
+      const info = await inspectBinShim(dir, spec);
+      if (info.owned) {
+        hasOwned = true;
+        break;
+      }
+    }
+    if (hasOwned) {
+      kept.push(dir);
+    }
+  }
+  const deduped = await deduplicateBinDirs(kept);
+  const nextCfg = { ...cfg };
+  if (deduped.length > 0) {
+    nextCfg.binShimDirs = deduped;
+  } else {
+    delete nextCfg.binShimDirs;
+  }
+  const tmpPath = `${cfgPath}.tmp.${process.pid}.${Date.now()}`;
+  await fs.writeFile(tmpPath, `${JSON.stringify(nextCfg, null, 2)}\n`, "utf8");
+  try {
+    await fs.rename(tmpPath, cfgPath);
+  } catch {
+    try {
+      await fs.copyFile(tmpPath, cfgPath);
+    } finally {
+      await fs.rm(tmpPath, { force: true }).catch(() => {});
+    }
+  }
+}
+
 async function collectBinShimStatuses(targetDir, binShimDir = "") {
-  const dirs = binShimDir ? [binShimDir] : getDefaultBinShimDirs();
+  const dirs = binShimDir
+    ? [binShimDir]
+    : await deduplicateBinDirs([
+        ...getDefaultBinShimDirs(),
+        ...(await readRecordedBinShimDirs()),
+      ]);
   const targetCompare = await canonicalizeEntryComparePath(targetDir);
   const dirReports = [];
 
@@ -1100,7 +1132,12 @@ async function collectBinShimStatuses(targetDir, binShimDir = "") {
 }
 
 async function findMatchingBinShims(targetPluginDir, binShimDir = "") {
-  const dirs = binShimDir ? [binShimDir] : getDefaultBinShimDirs();
+  const dirs = binShimDir
+    ? [binShimDir]
+    : await deduplicateBinDirs([
+        ...getDefaultBinShimDirs(),
+        ...(await readRecordedBinShimDirs()),
+      ]);
   const targetCompare = await canonicalizeEntryComparePath(targetPluginDir);
   const matches = [];
   for (const dir of dirs) {
@@ -1114,35 +1151,6 @@ async function findMatchingBinShims(targetPluginDir, binShimDir = "") {
     }
   }
   return matches;
-}
-
-function toComparePath(p) {
-  const normalized = path.resolve(p);
-  return process.platform === "win32" || process.platform === "darwin"
-    ? normalized.toLowerCase()
-    : normalized;
-}
-
-async function canonicalizeExistingPath(p) {
-  const resolved = path.resolve(p);
-  const tail = [];
-  let cur = resolved;
-  while (true) {
-    try {
-      const real = await fs.realpath(cur);
-      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
-    } catch (err) {
-      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
-        return resolved;
-      }
-      const parent = path.dirname(cur);
-      if (parent === cur) {
-        return resolved;
-      }
-      tail.push(path.basename(cur));
-      cur = parent;
-    }
-  }
 }
 
 async function canonicalizeEntryComparePath(p) {
@@ -1355,6 +1363,220 @@ async function verifySessionStartLive(hookScriptPath, sampleWorkspace) {
   });
 }
 
+async function validateHooksJson(targetDir) {
+  const hooksPath = path.join(targetDir, "hooks.json");
+  let raw;
+  try {
+    raw = await fs.readFile(hooksPath, "utf8");
+  } catch (err) {
+    return {
+      ok: false,
+      error: `missing or unreadable hooks.json (${err?.code || "ERR"})`,
+      events: {},
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {
+      ok: false,
+      error: "hooks.json is not valid JSON",
+      events: {},
+    };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: "hooks.json root must be a JSON object",
+      events: {},
+    };
+  }
+
+  const expectedHooks = [
+    { event: "SessionStart", bundle: "session-start.mjs" },
+    { event: "PreToolUse", bundle: "pre-tool-use.mjs" },
+  ];
+
+  const extractEventCommands = (eventName) => {
+    const commands = [];
+    for (const groupVal of Object.values(parsed)) {
+      if (!groupVal || typeof groupVal !== "object" || Array.isArray(groupVal)) continue;
+      const entries = groupVal[eventName];
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (!entry || typeof entry !== "object") continue;
+        if (typeof entry.command === "string" && entry.command.trim()) {
+          commands.push(entry.command);
+        }
+        if (Array.isArray(entry.hooks)) {
+          for (const sub of entry.hooks) {
+            if (sub && typeof sub === "object" && typeof sub.command === "string" && sub.command.trim()) {
+              commands.push(sub.command);
+            }
+          }
+        }
+      }
+    }
+    return commands;
+  };
+
+  const commandReferencesBundle = (cmd, bundleName) => {
+    if (!cmd.includes(".mjs")) return false;
+    const escaped = bundleName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const distArgRe = new RegExp(`['"]dist['"]\\s*,\\s*['"]${escaped}['"]`);
+    const pathRe = new RegExp(`(?:^|[^A-Za-z0-9._-])(?:dist[\\\\/])?${escaped}(?:$|[^A-Za-z0-9._-])`);
+    return distArgRe.test(cmd) || pathRe.test(cmd);
+  };
+
+  const events = {};
+  const errors = [];
+  for (const { event, bundle } of expectedHooks) {
+    const commands = extractEventCommands(event);
+    const bundlePath = path.join(targetDir, "dist", bundle);
+    const bundleStat = await statSafe(bundlePath);
+    const bundleExists = Boolean(bundleStat?.isFile());
+    const hasCommand = commands.length > 0;
+    const pointsToBundle = commands.some((cmd) => commandReferencesBundle(cmd, bundle));
+    let eventError = null;
+    if (!hasCommand) {
+      eventError = `missing ${event} command`;
+    } else if (!pointsToBundle) {
+      eventError = `${event} command does not reference dist/${bundle}`;
+    } else if (!bundleExists) {
+      eventError = `missing ${event} bundle dist/${bundle}`;
+    }
+    if (eventError) errors.push(eventError);
+    events[event] = {
+      ok: !eventError,
+      bundle: `dist/${bundle}`,
+      bundleExists,
+      commandCount: commands.length,
+      error: eventError,
+    };
+  }
+
+  return {
+    ok: errors.length === 0,
+    error: errors.join("; ") || null,
+    events,
+  };
+}
+
+async function verifyPreToolUseLive(hookScriptPath, sampleWorkspace) {
+  const start = Date.now();
+  const hookStat = await statSafe(hookScriptPath);
+  if (!hookStat?.isFile()) {
+    return {
+      ok: false,
+      durationMs: Date.now() - start,
+      decision: null,
+      error: `missing ${hookScriptPath}`,
+    };
+  }
+  const tempStateDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-doctor-pretool-"));
+  const cleanEnv = {
+    ...process.env,
+    AGY_FAST_HOOK_STATE_DIR: tempStateDir,
+  };
+  delete cleanEnv.AGY_FAST_ENFORCE;
+  try {
+    return await new Promise((resolve) => {
+      const child = spawn(process.execPath, [hookScriptPath], {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        env: cleanEnv,
+      });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        finish({
+          ok: false,
+          durationMs: Date.now() - start,
+          decision: null,
+          error: "PreToolUse hook smoke test timed out after 5s",
+        });
+      }, 5000);
+      timer.unref();
+
+      child.stdout.on("data", (d) => {
+        stdout += d.toString("utf8");
+      });
+      child.stderr.on("data", (d) => {
+        stderr += d.toString("utf8");
+      });
+      child.on("error", (err) => {
+        finish({
+          ok: false,
+          durationMs: Date.now() - start,
+          decision: null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+      child.on("close", (code) => {
+        if (code !== 0) {
+          finish({
+            ok: false,
+            durationMs: Date.now() - start,
+            decision: null,
+            error: `PreToolUse hook exited with code ${code}${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+          });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout.trim());
+          const decision = parsed?.decision;
+          if (decision !== "allow" && decision !== "deny") {
+            finish({
+              ok: false,
+              durationMs: Date.now() - start,
+              decision: null,
+              error: `Unexpected PreToolUse JSON output: ${stdout.trim()}`,
+            });
+            return;
+          }
+          finish({
+            ok: true,
+            durationMs: Date.now() - start,
+            decision,
+            error: null,
+          });
+        } catch (err) {
+          finish({
+            ok: false,
+            durationMs: Date.now() - start,
+            decision: null,
+            error: `Invalid PreToolUse JSON output: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      });
+
+      child.stdin.end(
+        JSON.stringify({
+          toolCall: {
+            name: "edit_file",
+            args: { TargetFile: path.join(sampleWorkspace, "doctor-smoke.txt") },
+          },
+          stepIdx: 1,
+          conversationId: `agy-fast-doctor-${process.pid}`,
+          cwd: sampleWorkspace,
+          workspacePaths: [sampleWorkspace],
+        }),
+      );
+    });
+  } finally {
+    await fs.rm(tempStateDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function assertSourceFilesPresent(srcRoot) {
   for (const rel of RUNTIME_FILES) {
     const src = path.join(srcRoot, rel);
@@ -1395,58 +1617,14 @@ function formatLockedTargetError(targetPath, err) {
   );
 }
 
-async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
-  await assertSourceFilesPresent(srcRoot);
-  await fs.mkdir(dstRoot, { recursive: true });
-  // Sync plugin.json LAST so a partial failure never advances the installed version marker
-  // while dist/*.mjs remain on the previous version.
-  const runtimeWithoutManifest = RUNTIME_FILES.filter((rel) => rel !== "plugin.json");
-  const toCopy = [...runtimeWithoutManifest];
-  for (const opt of OPTIONAL_DOC_FILES) {
-    if (await pathExists(path.join(srcRoot, opt))) {
-      toCopy.push(opt);
-    }
-  }
-  toCopy.push("plugin.json");
-
-  let seq = 0;
-  for (const rel of toCopy) {
-    const src = path.join(srcRoot, rel);
-    const dst = path.join(dstRoot, rel);
-    await fs.mkdir(path.dirname(dst), { recursive: true });
-    const tmp = `${dst}.agy-tmp.${process.pid}.${seq++}`;
-    try {
-      await fs.copyFile(src, tmp);
-    } catch (err) {
-      await fs.rm(tmp, { force: true }).catch(() => {});
-      throw err;
-    }
-    try {
-      await fs.rename(tmp, dst);
-    } catch {
-      try {
-        await fs.copyFile(tmp, dst);
-      } finally {
-        await fs.rm(tmp, { force: true }).catch(() => {});
-      }
-    }
-  }
-}
-
-function parseToolLoadingValue(raw) {
-  if (typeof raw !== "string") return "";
-  const v = raw.trim().toLowerCase();
-  return v === "eager" || v === "lazy" ? v : "";
-}
-
 async function resolveEffectiveToolLoading(explicitOverride = "") {
-  const explicit = parseToolLoadingValue(explicitOverride);
+  const explicit = parseToolLoadingMode(explicitOverride);
   if (explicit) return explicit;
-  const fromEnv = parseToolLoadingValue(process.env.AGY_FAST_TOOL_LOADING || "");
+  const fromEnv = parseToolLoadingMode(process.env.AGY_FAST_TOOL_LOADING || "");
   if (fromEnv) return fromEnv;
   const cfgPath = path.join(getUpdaterCacheDir(), "config.json");
   const cfg = (await readJsonSafe(cfgPath)) || {};
-  return parseToolLoadingValue(cfg.toolLoading) || "eager";
+  return parseToolLoadingMode(cfg.toolLoading) || "eager";
 }
 
 async function applyToolLoadingToCopiedPluginDir(pluginDir, mode) {
@@ -1456,32 +1634,10 @@ async function applyToolLoadingToCopiedPluginDir(pluginDir, mode) {
   if (await pathExists(path.join(pluginDir, ".git"))) {
     return { applied: false, reason: "git-clone" };
   }
-  const mcpPath = path.join(pluginDir, "mcp_config.json");
-  const cfg = await readJsonSafe(mcpPath);
-  if (!cfg?.mcpServers?.fast || typeof cfg.mcpServers.fast !== "object") {
-    return { applied: false, reason: "invalid-mcp-config" };
-  }
-  if (mode === "lazy") {
-    delete cfg.mcpServers.fast.tools;
-  } else {
-    const toolsMap = {};
-    for (const tool of EXPECTED_MCP_TOOLS) {
-      toolsMap[tool] = { eager: true };
-    }
-    cfg.mcpServers.fast.tools = toolsMap;
-  }
-  const tmpPath = `${mcpPath}.tmp.${process.pid}.${Date.now()}`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
-  try {
-    await fs.rename(tmpPath, mcpPath);
-  } catch {
-    try {
-      await fs.copyFile(tmpPath, mcpPath);
-    } finally {
-      await fs.rm(tmpPath, { force: true }).catch(() => {});
-    }
-  }
-  return { applied: true, reason: null };
+  const applied = await applyToolLoadingToMcpConfig(pluginDir, mode);
+  return applied
+    ? { applied: true, reason: null }
+    : { applied: false, reason: "invalid-mcp-config" };
 }
 
 async function snapshotLocalRuleFiles(pluginDir) {
@@ -1722,6 +1878,7 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   } catch (err) {
     if (!opts.useLink && isoStat?.isDirectory() && !isoStat.isSymbolicLink() && isLockedTargetError(err)) {
       try {
+        await assertSourceFilesPresent(resolvedSrc);
         await syncRuntimeFilesAtomically(resolvedSrc, isolated.pluginDir);
       } catch (syncErr) {
         if (isLockedTargetError(syncErr)) {
@@ -2194,8 +2351,10 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     targetDir,
     installed: exists,
     mcpTools: [],
+    hooksConfig: null,
     hookLatencyMs: null,
     hookBytes: null,
+    preToolUse: null,
     agyValidated: null,
     localStorage: null,
     hostHygiene: null,
@@ -2210,12 +2369,17 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
 
   const mcpPath = path.join(targetDir, "dist", "mcp-server.mjs");
   const hookPath = path.join(targetDir, "dist", "session-start.mjs");
+  const preToolHookPath = path.join(targetDir, "dist", "pre-tool-use.mjs");
   const mcpCheck = await verifyMcpServerLive(mcpPath);
+  const hooksCheck = await validateHooksJson(targetDir);
   const hookCheck = await verifySessionStartLive(hookPath, targetDir);
+  const preToolCheck = await verifyPreToolUseLive(preToolHookPath, targetDir);
 
   report.mcpTools = mcpCheck.tools;
+  report.hooksConfig = hooksCheck;
   report.hookLatencyMs = hookCheck.durationMs;
   report.hookBytes = hookCheck.bytes;
+  report.preToolUse = preToolCheck;
 
   if (hasAgy) {
     const valRes = spawnCliSync("agy", ["plugin", "validate", "--strict", targetDir], {
@@ -2259,8 +2423,8 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       : "";
   const effectiveEditsFormat = validEnvEditsFormat || validCfgEditsFormat || "auto";
   const effectiveToolLoading =
-    parseToolLoadingValue(process.env.AGY_FAST_TOOL_LOADING || "") ||
-    parseToolLoadingValue(updaterCfg.toolLoading) ||
+    parseToolLoadingMode(process.env.AGY_FAST_TOOL_LOADING || "") ||
+    parseToolLoadingMode(updaterCfg.toolLoading) ||
     "eager";
   const installedMcpCfg = await readJsonSafe(path.join(targetDir, "mcp_config.json"));
   const installedToolsMap =
@@ -2328,7 +2492,21 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       `  - Host compat : editsFormat=${effectiveEditsFormat} (active edits schema: ${mcpCheck.applyEditsSchemaType}; host=${hostEnvLabel})`,
     );
     console.log(
+      `  - hooks.json  : ${
+        hooksCheck.ok
+          ? "OK (SessionStart, PreToolUse -> dist/*.mjs)"
+          : `FAILED (${hooksCheck.error})`
+      }`,
+    );
+    console.log(
       `  - SessionStart: ${hookCheck.bytes > 0 ? "OK" : "EMPTY (FAILED)"} (${hookCheck.durationMs}ms, ${hookCheck.bytes} bytes)`,
+    );
+    console.log(
+      `  - PreToolUse  : ${
+        preToolCheck.ok
+          ? `OK (${preToolCheck.durationMs}ms, decision=${preToolCheck.decision})`
+          : `FAILED (${preToolCheck.error})`
+      }`,
     );
     const availCmp = updaterState.availableVersion
       ? compareSemverSimple(updaterState.availableVersion, installedVersion)
@@ -2501,7 +2679,9 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     binShims.some((b) => b.status === "broken");
   const ok =
     hasAllExpectedTools &&
+    hooksCheck.ok &&
     hookCheck.bytes > 0 &&
+    preToolCheck.ok &&
     !hasBrokenIsolated &&
     !hasBrokenBinShims &&
     (report.agyValidated === null || report.agyValidated === true);
@@ -2654,17 +2834,12 @@ async function runInstall(opts) {
     await writeUpdaterConfigFile(patch);
   }
 
-  // Record source checkout path for local evolution feedback when installing from dev source
-  if (
-    process.env.AGY_FAST_FEEDBACK?.trim().toLowerCase() !== "off" &&
-    (await pathExists(path.join(REPO_ROOT, "src", "mcp-server-core.ts")))
-  ) {
-    await writeUpdaterConfigFile({ feedbackRepoDir: REPO_ROOT });
-  }
-
   let shimInstallRes = null;
   if (opts.binShim || opts.binShimDir) {
     shimInstallRes = await installBinShims(resolvedDst, opts);
+    if (shimInstallRes?.binDir && (opts.binShimDir || shimInstallRes.installed.length > 0)) {
+      await recordBinShimDir(shimInstallRes.binDir);
+    }
   }
 
   const checkBinShims = Boolean(shimInstallRes?.attempted);
@@ -2733,7 +2908,7 @@ async function runConfig(opts) {
     console.log(`  - autoUpdate        : ${cfg.autoUpdate || "notify"}`);
     console.log(`  - checkIntervalHours: ${cfg.checkIntervalHours || 4}`);
     console.log(`  - channel           : ${cfg.channel || "release"}`);
-    console.log(`  - repoUrl           : ${cfg.repoUrl || "https://github.com/INK-Q/agy-fast.git"}`);
+    console.log(`  - repoUrl           : ${cfg.repoUrl || DEFAULT_REPO_URL}`);
     console.log(`  - editsFormat       : ${cfg.editsFormat || "auto"}`);
     console.log(`  - toolLoading       : ${cfg.toolLoading || "eager"}`);
     if (appliedToolLoadingNote) {
@@ -2989,6 +3164,9 @@ async function runUpdate(opts) {
   ) {
     if (opts.binShim || opts.binShimDir) {
       shimInstallRes = await installBinShims(resolvedDst, opts);
+      if (shimInstallRes?.binDir && (opts.binShimDir || shimInstallRes.installed.length > 0)) {
+        await recordBinShimDir(shimInstallRes.binDir);
+      }
     } else if (parsed.status === "updated" && !skipBinShims && process.platform !== "win32") {
       // If existing owned POSIX symlink shims point to this plugin and an update replaced
       // target scripts without +x bits, restore +x without creating new shims.
@@ -3038,73 +3216,75 @@ async function runUninstall(opts) {
 
   const matchingShims = await findMatchingBinShims(resolvedDst, opts.binShimDir);
 
-  if (!dstStat && existingIsolated.length === 0 && matchingShims.length === 0) {
+  if (!dstStat && existingIsolated.length === 0 && matchingShims.length === 0 && !opts.purge) {
     if (!opts.quiet) {
       console.log(`Nothing to remove (${resolvedDst} does not exist).`);
     }
     return;
   }
 
-  const resolvedSrc = await fs.realpath(REPO_ROOT);
-  const srcCompare = toComparePath(resolvedSrc);
-  const hasSrcDir = await pathExists(path.join(resolvedSrc, "src"));
+  if (dstStat || existingIsolated.length > 0) {
+    const resolvedSrc = await fs.realpath(REPO_ROOT);
+    const srcCompare = toComparePath(resolvedSrc);
+    const hasSrcDir = await pathExists(path.join(resolvedSrc, "src"));
 
-  const guardTarget = async (targetPath, stat) => {
-    if (!stat.isSymbolicLink()) {
-      const targetCompare = toComparePath(await fs.realpath(targetPath));
-      if (srcCompare === targetCompare && hasSrcDir) {
-        throw new Error(
-          `Refusing to delete the active source repository at ${targetPath}. Remove it manually if desired.`,
-        );
+    const guardTarget = async (targetPath, stat) => {
+      if (!stat.isSymbolicLink()) {
+        const targetCompare = toComparePath(await fs.realpath(targetPath));
+        if (srcCompare === targetCompare && hasSrcDir) {
+          throw new Error(
+            `Refusing to delete the active source repository at ${targetPath}. Remove it manually if desired.`,
+          );
+        }
+        if (isStrictAncestorPath(targetCompare, srcCompare)) {
+          throw new Error(
+            `Refusing to delete ${targetPath}: target is an ancestor directory of ${resolvedSrc}.`,
+          );
+        }
       }
-      if (isStrictAncestorPath(targetCompare, srcCompare)) {
-        throw new Error(
-          `Refusing to delete ${targetPath}: target is an ancestor directory of ${resolvedSrc}.`,
-        );
+      await assertRemovableTarget(targetPath, stat);
+    };
+
+    if (dstStat) {
+      await guardTarget(resolvedDst, dstStat);
+    }
+    for (const { isolated, stat } of existingIsolated) {
+      await guardTarget(isolated.pluginDir, stat);
+    }
+
+    if (dstStat && hasCommand("agy", ["--version"]) && !opts.skipEnable && isGlobalTarget) {
+      spawnCliSync("agy", ["plugin", "disable", PLUGIN_NAME], {
+        stdio: "ignore",
+        timeout: 10_000,
+      });
+    }
+
+    for (const { isolated, stat } of existingIsolated) {
+      try {
+        await removeTargetPath(isolated.pluginDir, stat, { quiet: opts.quiet });
+      } catch (err) {
+        if (isLockedTargetError(err)) {
+          throw formatLockedTargetError(isolated.pluginDir, err);
+        }
+        throw err;
+      }
+      if (!opts.quiet) {
+        console.log(`Removed agy-fast from ${isolated.pluginDir} (${isolated.label})`);
       }
     }
-    await assertRemovableTarget(targetPath, stat);
-  };
 
-  if (dstStat) {
-    await guardTarget(resolvedDst, dstStat);
-  }
-  for (const { isolated, stat } of existingIsolated) {
-    await guardTarget(isolated.pluginDir, stat);
-  }
-
-  if (dstStat && hasCommand("agy", ["--version"]) && !opts.skipEnable && isGlobalTarget) {
-    spawnCliSync("agy", ["plugin", "disable", PLUGIN_NAME], {
-      stdio: "ignore",
-      timeout: 10_000,
-    });
-  }
-
-  for (const { isolated, stat } of existingIsolated) {
-    try {
-      await removeTargetPath(isolated.pluginDir, stat, { quiet: opts.quiet });
-    } catch (err) {
-      if (isLockedTargetError(err)) {
-        throw formatLockedTargetError(isolated.pluginDir, err);
+    if (dstStat) {
+      try {
+        await removeTargetPath(resolvedDst, dstStat, { quiet: opts.quiet });
+      } catch (err) {
+        if (isLockedTargetError(err)) {
+          throw formatLockedTargetError(resolvedDst, err);
+        }
+        throw err;
       }
-      throw err;
-    }
-    if (!opts.quiet) {
-      console.log(`Removed agy-fast from ${isolated.pluginDir} (${isolated.label})`);
-    }
-  }
-
-  if (dstStat) {
-    try {
-      await removeTargetPath(resolvedDst, dstStat, { quiet: opts.quiet });
-    } catch (err) {
-      if (isLockedTargetError(err)) {
-        throw formatLockedTargetError(resolvedDst, err);
+      if (!opts.quiet) {
+        console.log(`Removed agy-fast from ${resolvedDst}`);
       }
-      throw err;
-    }
-    if (!opts.quiet) {
-      console.log(`Removed agy-fast from ${resolvedDst}`);
     }
   }
 
@@ -3122,9 +3302,84 @@ async function runUninstall(opts) {
         }
       }
     }
+    await pruneRecordedBinShimDirs();
     if (!opts.quiet) {
       for (const [dir, names] of removedByDir) {
         console.log(`Removed bin shim(s) from ${dir}: ${names.join(", ")}`);
+      }
+    }
+  }
+
+  if (opts.purge) {
+    const purgedPaths = [];
+    const cacheDir = getUpdaterCacheDir();
+    const statePath = await getUpdaterStatePath(resolvedDst);
+    const stateDir = path.dirname(statePath);
+    const cacheCmp = toComparePath(await canonicalizeExistingPath(cacheDir));
+    const stateDirCmp = toComparePath(await canonicalizeExistingPath(stateDir));
+    const isSharedCache = isGlobalTarget || cacheCmp === stateDirCmp;
+
+    if (isSharedCache) {
+      if (await lstatSafe(cacheDir)) {
+        await fs.rm(cacheDir, { recursive: true, force: true });
+        purgedPaths.push({ label: "updater cache/state", path: cacheDir });
+      }
+      const geminiHome = process.env.GEMINI_HOME?.trim();
+      if (geminiHome && !process.env.AGY_FAST_CACHE_DIR?.trim()) {
+        const geminiCacheDir = path.join(path.resolve(geminiHome), "cache", PLUGIN_NAME);
+        const geminiCacheCmp = toComparePath(await canonicalizeExistingPath(geminiCacheDir));
+        if (geminiCacheCmp !== cacheCmp && (await lstatSafe(geminiCacheDir))) {
+          await fs.rm(geminiCacheDir, { recursive: true, force: true });
+          purgedPaths.push({ label: "GEMINI_HOME cache", path: geminiCacheDir });
+        }
+      }
+      for (const isolated of isolatedTargets) {
+        const isoCacheDir = path.join(isolated.geminiRoot, "cache", PLUGIN_NAME);
+        const isoCacheCmp = toComparePath(await canonicalizeExistingPath(isoCacheDir));
+        if (isoCacheCmp !== cacheCmp && (await lstatSafe(isoCacheDir))) {
+          await fs.rm(isoCacheDir, { recursive: true, force: true });
+          purgedPaths.push({ label: `${isolated.label} cache`, path: isoCacheDir });
+        }
+      }
+    } else {
+      if (await lstatSafe(stateDir)) {
+        await fs.rm(stateDir, { recursive: true, force: true });
+        purgedPaths.push({ label: "updater state", path: stateDir });
+      }
+      const installsDir = path.dirname(stateDir);
+      try {
+        const remainingInstalls = await fs.readdir(installsDir);
+        if (remainingInstalls.length === 0) {
+          await fs.rmdir(installsDir).catch(() => {});
+        }
+      } catch {
+        // installsDir missing or unreadable
+      }
+      const hasGlobalInstall = Boolean(await lstatSafe(getGlobalPluginDir()));
+      const hasOtherInstalls = await pathExists(installsDir);
+      if (!hasGlobalInstall && !hasOtherInstalls && (await lstatSafe(cacheDir))) {
+        const cfg = await readJsonSafe(path.join(cacheDir, "config.json"));
+        const remainingShimDirs = Array.isArray(cfg?.binShimDirs) ? cfg.binShimDirs : [];
+        if (remainingShimDirs.length === 0) {
+          await fs.rm(cacheDir, { recursive: true, force: true });
+          purgedPaths.push({ label: "updater cache/state", path: cacheDir });
+        }
+      }
+    }
+
+    const hookStateDir = getHookStateDir();
+    const hasExplicitHookDir = Boolean(process.env.AGY_FAST_HOOK_STATE_DIR?.trim());
+    if ((isGlobalTarget || hasExplicitHookDir) && (await lstatSafe(hookStateDir))) {
+      await fs.rm(hookStateDir, { recursive: true, force: true });
+      purgedPaths.push({ label: "hook state", path: hookStateDir });
+    }
+
+    if (!opts.quiet) {
+      for (const entry of purgedPaths) {
+        console.log(`Purged ${entry.label}: ${entry.path}`);
+      }
+      if (!dstStat && existingIsolated.length === 0 && matchingShims.length === 0 && purgedPaths.length === 0) {
+        console.log(`Nothing to remove (${resolvedDst} does not exist).`);
       }
     }
   }
@@ -3238,7 +3493,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("run_checks")) {
     rows.push(
-      "| Run >=2 independent non-interactive shell commands concurrently | `run_checks` | Default `compact`; shared 150s budget |",
+      "| Run >=2 independent non-interactive shell commands concurrently (or 1 >4 KB noisy command) | `run_checks` | Default `compact`; shared 150s budget (1 command <=120s/<4 KB or >120s -> native shell) |",
     );
   }
 
@@ -3267,7 +3522,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("run_checks")) {
     bullets.push(
-      "- **Use `run_checks` for >=2 commands**: Keep single lightweight commands in the native shell (or use `run_checks` when 1 command emits >10 KB noisy logs); default to `outputMode: \"compact\"` (use `\"full\"` only when passing stdout is needed) and stay within the shared `150`s MCP budget.",
+      "- **Use `run_checks` for >=2 commands or >4 KB logs**: Keep 1 short low-output command (<=120s, <4 KB) or >120s/daemon commands in the native shell, and use `run_checks` for >=2 independent commands or 1 noisy command (>4 KB); default to `outputMode: \"compact\"` (use `\"full\"` only when passing stdout is needed) and stay within the shared `150`s MCP budget.",
     );
   }
   if (enabled.has("batch_search") || enabled.has("apply_edits") || enabled.has("run_checks")) {
@@ -3367,6 +3622,10 @@ async function main() {
     throw new Error(
       "--bin-shim and --bin-shim-dir are only supported with install, update, status, doctor, and uninstall.",
     );
+  }
+
+  if (opts.purge && opts.command !== "uninstall") {
+    throw new Error("--purge is only supported with the 'uninstall' command.");
   }
 
   switch (opts.command) {

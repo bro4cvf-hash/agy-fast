@@ -17,7 +17,7 @@
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-64748B?style=flat-square&labelColor=0F172A)](#quick-start)
 [![MIT License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square&labelColor=0F172A)](LICENSE)
 
-[What's New in This Fork](#whats-new-in-this-fork) · [Quick Start](#quick-start) · [How It Works](#how-it-works) · [The 5 MCP Tools](#the-5-mcp-tools) · [Evolution Loop (`/evolve`)](#evolution-feedback-loop-evolve) · [Benchmarks](#benchmarks) · [Development](#development)
+[What's New in This Fork](#whats-new-in-this-fork) · [Quick Start](#quick-start) · [How It Works](#how-it-works) · [The 5 MCP Tools](#the-5-mcp-tools) · [Benchmarks](#benchmarks) · [Development](#development)
 
 </div>
 
@@ -25,7 +25,7 @@
 
 This repository is an active fork of [**`INK-Q/agy-fast`**](https://github.com/INK-Q/agy-fast) (based on `v0.3.4`). **`agy-fast`** is a zero-dependency, policy-compliant local [MCP](https://modelcontextprotocol.io/) plugin for **Google Antigravity** (CLI `agy`, Desktop 2.0, and IDE). It cuts agent wall-clock latency, billable token quota, and upload traffic by consolidating high-frequency searches, multi-language symbol outlines, atomic multi-file edits, and build/test checks into batched local calls—and injecting a sub-50 ms workspace snapshot once per session—without patching client binaries or bypassing Antigravity's built-in safety evaluations.
 
-On top of upstream `INK-Q/agy-fast`, this fork adds a **closed-loop session telemetry & `/evolve` feedback system**, **Windows PowerShell auto-routing with `-EncodedCommand`**, **`batch_search` depth/exclude/no-ignore controls**, **smarter `cwd` inference & edit mismatch diagnostics**, and **tighter routing rules** built from real multi-workspace usage.
+On top of upstream `INK-Q/agy-fast`, this fork adds **`PreToolUse` batch enforcement**, **Windows PowerShell auto-routing with `-EncodedCommand`**, **`batch_search` depth/exclude/no-ignore/dir controls**, **smarter `cwd` inference & edit mismatch diagnostics**, and **tighter routing rules** built from real multi-workspace usage.
 
 <p align="center">
   <img src="assets/demo-before-after.gif" alt="agy-fast Before vs. After multi-file workflow comparison: 6 turns (48.2s) reduced to 2 turns (14.1s) with 0 disk spills" width="100%" />
@@ -35,7 +35,7 @@ On top of upstream `INK-Q/agy-fast`, this fork adds a **closed-loop session tele
 
 | Area | Fork Enhancements over Upstream [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast) |
 | :--- | :--- |
-| **Evolution Feedback Loop (`/evolve` + `Stop` Hook)** | Adds [`dist/session-stop.mjs`](dist/session-stop.mjs) (`Stop` hook in [`hooks.json`](hooks.json)), live MCP telemetry ([`src/utils/telemetry.ts`](src/utils/telemetry.ts)), transcript friction analysis ([`src/utils/stop-analyzer.ts`](src/utils/stop-analyzer.ts)), a persistent store (`.agy-fast/feedback-store.json` + [`feedback.md`](feedback.md)), a `SessionStart` digest, `--cli feedback` management commands, and the [`.agents/skills/evolve/SKILL.md`](.agents/skills/evolve/SKILL.md) skill. |
+| **Pre-Tool Batch Enforcement (`PreToolUse` Hook)** | Adds [`dist/pre-tool-use.mjs`](dist/pre-tool-use.mjs) (`PreToolUse` hook in [`hooks.json`](hooks.json) matching `edit_file\|write_file\|run_command\|swarm`) to block serial/parallel `edit_file`/`write_file` and parallel `run_command` calls when batching into `apply_edits` or `run_checks` applies (exempting artifacts, `Append: true`, large standalone writes, and non-batchable/daemon commands; disable via `AGY_FAST_ENFORCE=0`). |
 | **Upgraded `batch_search`** | Adds `maxDepth` (`1..32`, CLI `--max-depth`), `noIgnore` (CLI `--no-ignore`, still pruning high-noise directories like `.git`/`node_modules` unless explicitly targeted), `exclude` glob arrays (CLI `--exclude`), a bounded 6-query concurrent pool, adaptive default result caps, and 2 MiB large-file skip warnings when explicitly targeted. |
 | **Windows PowerShell Routing & `run_checks` Timeouts** | Adds `shell` selection (`auto` \| `powershell` \| `pwsh` \| `cmd`, CLI `--shell`) with automatic Windows routing for `.ps1` scripts, PowerShell cmdlets/aliases, multi-line scripts, and leading `&` call operators via UTF-8 `-EncodedCommand` (`-NoLogo -NoProfile -NonInteractive`); raises default `timeoutSec` to `120` s (within the `150` s shared MCP budget) and emits actionable timeout guidance (`run_command` with `NotificationTimeoutSeconds` / `IsDaemon: true`). |
 | **Smarter `apply_edits` Diagnostics** | Prioritizes closest-match anchor hints, reports horizontal whitespace / tab-vs-space / indent-width mismatches accurately (suppressing false positives on 1-off hinted lines), and clarifies `startLine`–`endLine` search bounds on failure. |
@@ -73,7 +73,7 @@ irm https://raw.githubusercontent.com/bro4cvf-hash/agy-fast/main/install.ps1 | i
 ```
 
 > [!TIP]
-> **Activating in Desktop 2.0 / IDE:** Open **Customizations → Installed** in Antigravity, confirm `agy-fast` is enabled, and start a **new session** to load the `SessionStart`/`Stop` hooks and MCP tools.
+> **Activating in Desktop 2.0 / IDE:** Open **Customizations → Installed** in Antigravity, confirm `agy-fast` is enabled, and start a **new session** to load the `SessionStart`/`PreToolUse` hooks and MCP tools.
 >
 > **Launching `agy` CLI without approval prompts (optional):**
 > ```bash
@@ -154,11 +154,10 @@ Empirical analysis from upstream [`INK-Q/agy-fast`](https://github.com/INK-Q/agy
 | Component | Path | Role |
 | :--- | :--- | :--- |
 | **Plugin Manifest** | [`plugin.json`](plugin.json) | Standard Antigravity manifest; passes `agy plugin validate --strict` |
-| **Local Stdio MCP Server** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | Persistent local server exposing 5 eagerly loaded composite tools (`agy-fast_fast`) + live telemetry observer + `--cli` runner |
-| **Startup Snapshot Hook** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | Runs once on `SessionStart` (`<=1.5 KB` workspace snapshot, 24 KB rule-cap warning, host compat notice, and `/evolve` digest) |
-| **Session Stop Analyzer Hook** | [`hooks.json`](hooks.json) → [`dist/session-stop.mjs`](dist/session-stop.mjs) | Fork addition: scans finished session turns incrementally for friction/bypasses and optional 1-shot reflection |
+| **Local Stdio MCP Server** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | Persistent local server exposing 5 eagerly loaded composite tools (`agy-fast_fast`) + `--cli` runner |
+| **Startup Snapshot Hook** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | Runs once on `SessionStart` (`<=1.5 KB` workspace snapshot, 24 KB rule-cap warning, and host compat notice) |
+| **Pre-Tool Enforcement Hook** | [`hooks.json`](hooks.json) → [`dist/pre-tool-use.mjs`](dist/pre-tool-use.mjs) | Fork addition: `PreToolUse` guard on `edit_file\|write_file\|run_command\|swarm` that enforces batching into `apply_edits` / `run_checks` (fail-open on error) |
 | **Routing & Hygiene Rules** | [`rules/AGENTS.md`](rules/AGENTS.md) | Compact routing guide with inlined schemas (supports user-owned `rules/AGENTS.local.md` with `trigger: always_on` frontmatter) |
-| **Evolution Skill** | [`.agents/skills/evolve/SKILL.md`](.agents/skills/evolve/SKILL.md) | Fork addition: `/evolve` triage workflow for `.agy-fast/feedback-store.json` and `feedback.md` |
 | **Background Update Checker** | [`dist/updater.mjs`](dist/updater.mjs) | Detached 4 h release checker (`notify`-only by default; verified staging + `SHA256SUMS.txt` + MCP smoke test on explicit update) |
 | **Offline Benchmark CLI** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | Local `transcript.jsonl` analyzer and before/after A/B comparator |
 
@@ -234,29 +233,9 @@ Empirical analysis from upstream [`INK-Q/agy-fast`](https://github.com/INK-Q/agy
 
 </details>
 
-## Evolution Feedback Loop (`/evolve`)
-
-This fork includes an opt-in-free, 100% local self-improvement feedback loop designed to turn real session friction into tested plugin fixes without cluttering chat:
-
-1. **Observe:** The MCP server records sanitized tool friction (edit mismatches, timeouts, slow queries, `cwd` rejections, arg corruption) in-process, and the `Stop` hook (`dist/session-stop.mjs`) incrementally inspects transcripts for bypasses (serial `edit_file`/`write_file`, parallel `run_command`, missing `swarm` `--cli` briefs, missing `define_subagent` `EnableMCPTools: true`) while filtering out non-batchable calls (artifacts, `Append: true`, async/daemon commands, `>150` s builds).
-2. **Threshold & Deduplicate:** Observations go into `<repo>/.agy-fast/feedback-store.json` (gitignored) and render to `feedback.md` (gitignored). Low-signal items stay hidden as `watching` until seen across `>=2` sessions; dismissed signatures stay permanently silenced; resolved items auto-reopen as `[REGRESSION]` if they recur.
-3. **Triage with `/evolve` or CLI:**
-   ```bash
-   # Inspect surfaced & watching items
-   node dist/mcp-server.mjs --cli feedback list --all
-
-   # Add a manual qualitative idea
-   node dist/mcp-server.mjs --cli feedback add --title "..." --summary "..." --action "..."
-
-   # Dismiss noise permanently, mark fixed, or prune resolved history
-   node dist/mcp-server.mjs --cli feedback dismiss <id> --reason "..."
-   node dist/mcp-server.mjs --cli feedback resolve <id> --commit <sha>
-   node dist/mcp-server.mjs --cli feedback clean --keep 10
-   ```
-
 ## Direct CLI Mode (Swarm Workers & Scripts)
 
-Every MCP tool and the feedback store can be invoked directly without an MCP host via `dist/mcp-server.mjs --cli`:
+Every MCP tool can be invoked directly without an MCP host via `dist/mcp-server.mjs --cli`:
 
 ```bash
 node dist/mcp-server.mjs --cli search --path src --text "runChecks" --exclude "**/dist/**" --max-depth 4
@@ -264,7 +243,6 @@ node dist/mcp-server.mjs --cli outline src/a.ts src/b.ts
 node dist/mcp-server.mjs --cli slice src/a.ts:1-60 --outline src/b.ts
 node dist/mcp-server.mjs --cli edit --best-effort --diff --verify "npm run typecheck" --from-file edits.json
 node dist/mcp-server.mjs --cli check --compact --shell auto "npm run typecheck" "git status --short"
-node dist/mcp-server.mjs --cli feedback status
 ```
 
 ## Benchmarks
@@ -314,8 +292,8 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | `AGY_FAST_ALLOW_OUTSIDE_CWD` | `0` *(default)* \| `1` | Allow `apply_edits` writes and `verify.cwd` outside workspace `cwd` |
 | `AGY_FAST_SPILL` | `1` *(default)* \| `0` \| `off` | Enable/disable saving truncated tool output to `<cache>/spills/` (`<=2 MiB`, 20-file FIFO) |
 | `AGY_FAST_CACHE_DIR` | Path *(default: `~/.gemini/cache/agy-fast`)* | Overrides local cache directory for config, update state, and `spills/` |
-| `AGY_FAST_FEEDBACK_REPO` | Path | Overrides the target repo directory for `.agy-fast/feedback-store.json` & `feedback.md` |
-| `AGY_FAST_FEEDBACK_DISABLED` | `0` *(default)* \| `1` | Disables telemetry/Stop-hook feedback recording |
+| `AGY_FAST_ENFORCE` | `1` *(default)* \| `off` \| `0` \| `false` \| `disabled` | Enables or disables the `PreToolUse` batch-enforcement hook (`dist/pre-tool-use.mjs`) |
+| `AGY_FAST_HOOK_STATE_DIR` | Path *(default: `<os.tmpdir()>/agy-fast-pretool`)* | Overrides the directory used for `PreToolUse` per-session step guard state files |
 
 </details>
 
@@ -323,7 +301,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 
 - **Official interfaces only:** Built exclusively on documented Antigravity plugin APIs (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`). Never patches client binaries or alters safety evaluations (see [docs/SAFETY_MONITOR_ANALYSIS.md](docs/SAFETY_MONITOR_ANALYSIS.md)).
 - **Workspace write boundary & `.git` guard:** `apply_edits` blocks writes and `verify.cwd` outside workspace `cwd` (including symlink escapes and `.git` internals) by default, serializes in-process commits, and checks pre-write file freshness.
-- **Fail-open hooks & 100% local execution:** Both `SessionStart` and `Stop` hooks fail open cleanly (`{}`) on bad input or unreadable directories; all MCP tools, benchmarks, and feedback analysis run locally with zero external code/transcript uploads. See [SECURITY.md](SECURITY.md) for verification instructions.
+- **Fail-open hooks & 100% local execution:** `SessionStart` and `PreToolUse` hooks fail open cleanly (`{}` or `{"decision":"allow"}`) on bad input or unreadable directories; all MCP tools and benchmarks run locally with zero external code/transcript uploads. See [SECURITY.md](SECURITY.md) for verification instructions.
 
 ## Development
 
@@ -331,7 +309,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 npm install
 npm run typecheck    # Strict TypeScript check (tsc --noEmit)
 npm run build        # Bundle src/*.ts -> dist/*.mjs with esbuild
-npm test             # Build + run full unit, MCP protocol, hook, feedback, and installer suite
+npm test             # Build + run full unit, MCP protocol, hook, and installer suite
 npm run bench:stress # Run end-to-end stress & performance benchmark
 npm run validate     # Run `agy plugin validate --strict .`
 ```

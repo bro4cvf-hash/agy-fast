@@ -12,8 +12,11 @@ import {
   clearSkippedVersion,
   compareSemver,
   consumeSnapshotUpdateNotice,
+  DEFAULT_GITHUB_SLUG,
+  DEFAULT_REPO_URL,
   detectInstallKind,
   detectTagHijack,
+  EAGER_MCP_TOOLS,
   extractGithubSlug,
   fetchLatestRemoteVersion,
   getHomeDir,
@@ -45,6 +48,53 @@ describe("updater optional files", () => {
 
   it("includes README.ja.md in the optional updater file set", () => {
     assert.ok(UPDATER_OPTIONAL_FILES.includes("README.ja.md"));
+  });
+
+  it("uses bro4cvf-hash/agy-fast as default fork repo and keeps release.yml manifest in parity with UPDATER_RUNTIME_FILES", async () => {
+    assert.equal(DEFAULT_REPO_URL, "https://github.com/bro4cvf-hash/agy-fast.git");
+    assert.equal(DEFAULT_GITHUB_SLUG, "bro4cvf-hash/agy-fast");
+
+    const releaseYml = await fs.readFile(
+      path.join(REPO_ROOT, ".github", "workflows", "release.yml"),
+      "utf8",
+    );
+
+    const filesMatch = /const files\s*=\s*\[([\s\S]*?)\];/.exec(releaseYml);
+    assert.ok(filesMatch, "Expected 'const files = [...]' in .github/workflows/release.yml");
+    const shaFiles = Array.from(filesMatch[1]!.matchAll(/["']([^"']+)["']/g), (m) => m[1]!);
+
+    for (const rel of UPDATER_RUNTIME_FILES) {
+      assert.ok(
+        shaFiles.includes(rel),
+        `Expected UPDATER_RUNTIME_FILES entry '${rel}' in release.yml SHA256SUMS.txt files list`,
+      );
+    }
+    assert.equal(
+      shaFiles.includes("package.json"),
+      false,
+      "package.json must not be listed in release.yml SHA256SUMS.txt files list",
+    );
+
+    const attestMatch =
+      /attest-build-provenance[\s\S]*?subject-path:\s*\|\r?\n((?:[ \t]+\S[^\r\n]*\r?\n?)+)/.exec(
+        releaseYml,
+      );
+    assert.ok(attestMatch, "Expected attest-build-provenance subject-path in release.yml");
+    const attestedSubjects = attestMatch[1]!
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    const expectedRuntimeBundles = [
+      ...UPDATER_RUNTIME_FILES.filter((f) => f.startsWith("dist/") && f.endsWith(".mjs")),
+      "scripts/install.mjs",
+    ];
+    for (const target of expectedRuntimeBundles) {
+      assert.ok(
+        attestedSubjects.includes(target),
+        `Expected '${target}' in release.yml attest-build-provenance subject-path`,
+      );
+    }
   });
 });
 
@@ -632,12 +682,38 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   const msg = JSON.parse(line);
   if (msg.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
-  if (msg.method === "tools/list") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "a" }, { name: "b" }, { name: "c" }, { name: "d" }] } }) + "\\n");
+  if (msg.method === "tools/list") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: ${JSON.stringify(EAGER_MCP_TOOLS.map((name) => ({ name })))} } }) + "\\n");
 });\n`,
       "utf8",
     );
     const loudCheck = await verifyStagedPlugin(loudStage);
     assert.equal(loudCheck.ok, true);
+
+    // 3b. verifyStagedPlugin requires ALL 5 EAGER_MCP_TOOLS by name (4 tools or substituted tool name fails)
+    for (const partialTools of [
+      EAGER_MCP_TOOLS.slice(0, 4),
+      [...EAGER_MCP_TOOLS.slice(0, 4), "unexpected_tool"],
+    ]) {
+      const incompleteStage = path.join(
+        rootTmp,
+        `incomplete-tools-${partialTools[4] ?? "four"}`,
+      );
+      await copyRuntimeFixture(incompleteStage, "0.9.1", "incomplete");
+      await fs.writeFile(
+        path.join(incompleteStage, "dist", "mcp-server.mjs"),
+        `import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+  if (msg.method === "tools/list") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: ${JSON.stringify(partialTools.map((name) => ({ name })))} } }) + "\\n");
+});\n`,
+        "utf8",
+      );
+      const incompleteCheck = await verifyStagedPlugin(incompleteStage);
+      assert.equal(incompleteCheck.ok, false);
+      assert.match(incompleteCheck.reason ?? "", /smoke check failed/i);
+    }
 
     // 4. verifyStagedPlugin succeeds even when ambient AGY_FAST_TOOLS is set in parent env
     const ambientStage = path.join(rootTmp, "ambient-tools-stage");
@@ -655,17 +731,17 @@ rl.on("line", (line) => {
 
   it("hardens GitHub API fallbacks (no release->main downgrade on error, sanitized html_url, cross-platform home dir)", async () => {
     // 1. GitHub slug extraction & release URL builder
-    assert.equal(extractGithubSlug("https://github.com/INK-Q/agy-fast.git"), "INK-Q/agy-fast");
-    assert.equal(extractGithubSlug("git@github.com:INK-Q/agy-fast.git"), "INK-Q/agy-fast");
-    assert.equal(extractGithubSlug("https://evil.example/github.com/INK-Q/agy-fast.git"), null);
+    assert.equal(extractGithubSlug("https://github.com/bro4cvf-hash/agy-fast.git"), "bro4cvf-hash/agy-fast");
+    assert.equal(extractGithubSlug("git@github.com:bro4cvf-hash/agy-fast.git"), "bro4cvf-hash/agy-fast");
+    assert.equal(extractGithubSlug("https://evil.example/github.com/bro4cvf-hash/agy-fast.git"), null);
     assert.equal(extractGithubSlug("file:///tmp/origin.git"), null);
     assert.equal(
-      buildGithubReleaseUrl("https://github.com/INK-Q/agy-fast.git", "v0.3.1"),
-      "https://github.com/INK-Q/agy-fast/releases/tag/v0.3.1",
+      buildGithubReleaseUrl("https://github.com/bro4cvf-hash/agy-fast.git", "v0.3.1"),
+      "https://github.com/bro4cvf-hash/agy-fast/releases/tag/v0.3.1",
     );
     assert.equal(
-      buildGithubReleaseUrl("https://github.com/INK-Q/agy-fast.git", "main", "1234567abcdef"),
-      "https://github.com/INK-Q/agy-fast/commit/1234567abcdef",
+      buildGithubReleaseUrl("https://github.com/bro4cvf-hash/agy-fast.git", "main", "1234567abcdef"),
+      "https://github.com/bro4cvf-hash/agy-fast/commit/1234567abcdef",
     );
     assert.equal(buildGithubReleaseUrl("file:///tmp/origin.git", "v0.3.1"), undefined);
 
@@ -676,7 +752,7 @@ rl.on("line", (line) => {
     assert.equal(getHomeDir({ HOME: "/home/dave", USERPROFILE: "C:\\ignored" }, "linux"), "/home/dave");
 
     const noGitEnv = makeNoGitEnv();
-    const ghRepo = "https://github.com/INK-Q/agy-fast.git";
+    const ghRepo = "https://github.com/bro4cvf-hash/agy-fast.git";
 
     // 3. No-git /releases/latest sanitizes untrusted html_url back to github.com
     const calls1: string[] = [];
@@ -698,7 +774,7 @@ rl.on("line", (line) => {
     });
     assert.equal(calls1.length, 1);
     assert.equal(relInfo.version, "0.3.5");
-    assert.equal(relInfo.releaseUrl, "https://github.com/INK-Q/agy-fast/releases/tag/v0.3.5");
+    assert.equal(relInfo.releaseUrl, "https://github.com/bro4cvf-hash/agy-fast/releases/tag/v0.3.5");
     assert.equal(relInfo.publishedAt, "2026-06-01T00:00:00Z");
 
     // 4. No-git /releases/latest 404 falls back to /tags?per_page=30 and picks highest stable semver
@@ -722,8 +798,8 @@ rl.on("line", (line) => {
       }) as typeof fetch,
     });
     assert.deepEqual(calls2, [
-      "https://api.github.com/repos/INK-Q/agy-fast/releases/latest",
-      "https://api.github.com/repos/INK-Q/agy-fast/tags?per_page=30",
+      "https://api.github.com/repos/bro4cvf-hash/agy-fast/releases/latest",
+      "https://api.github.com/repos/bro4cvf-hash/agy-fast/tags?per_page=30",
     ]);
     assert.equal(tagsInfo.version, "0.3.1");
     assert.equal(tagsInfo.commitSha, "ccc");
@@ -742,7 +818,7 @@ rl.on("line", (line) => {
         return new Response(
           JSON.stringify({
             sha: "deadbeef1234567890",
-            html_url: "https://github.com/INK-Q/agy-fast/commit/deadbeef1234567890",
+            html_url: "https://github.com/bro4cvf-hash/agy-fast/commit/deadbeef1234567890",
             commit: { committer: { date: "2026-06-02T00:00:00Z" } },
           }),
           { status: 200 },
@@ -753,7 +829,7 @@ rl.on("line", (line) => {
     assert.equal(mainApiInfo.ref, "main");
     assert.equal(mainApiInfo.version, null);
     assert.equal(mainApiInfo.commitSha, "deadbeef1234567890");
-    assert.equal(mainApiInfo.releaseUrl, "https://github.com/INK-Q/agy-fast/commit/deadbeef1234567890");
+    assert.equal(mainApiInfo.releaseUrl, "https://github.com/bro4cvf-hash/agy-fast/commit/deadbeef1234567890");
 
     // 6. P0-2: Rate limit (403), 5xx, or network error on /releases/latest throws IMMEDIATELY (never calls /tags or /commits/main)
     for (const status of [403, 500]) {
@@ -873,7 +949,7 @@ rl.on("line", (line) => {
         availableVersion: "0.3.0",
         availableReason: "notify mode",
         availableInstallKind: "copied",
-        availableReleaseUrl: "https://github.com/INK-Q/agy-fast/releases/tag/v0.3.0",
+        availableReleaseUrl: "https://github.com/bro4cvf-hash/agy-fast/releases/tag/v0.3.0",
       },
       envBase,
     );
@@ -945,7 +1021,7 @@ rl.on("line", (line) => {
         availableVersion: "0.4.0",
         availableRef: "main",
         availableCommit: "oldsha1234567",
-        availableReleaseUrl: "https://github.com/INK-Q/agy-fast/commit/oldsha1234567",
+        availableReleaseUrl: "https://github.com/bro4cvf-hash/agy-fast/commit/oldsha1234567",
         availableInstallKind: "copied",
         availableReason: "notify mode",
       },
@@ -1124,7 +1200,7 @@ rl.on("line", (line) => {
         skippedVersion: undefined,
         availableRef: "main",
         availableCommit: "abcdef1234567890",
-        availableReleaseUrl: "https://github.com/INK-Q/agy-fast/commit/abcdef1234567890",
+        availableReleaseUrl: "https://github.com/bro4cvf-hash/agy-fast/commit/abcdef1234567890",
         lastError: undefined,
       },
       env,
@@ -1135,7 +1211,7 @@ rl.on("line", (line) => {
       { env, encoding: "utf8" },
     );
     assert.match(mainDoc, /update available: main \(abcdef1\)/);
-    assert.match(mainDoc, /Release: https:\/\/github\.com\/INK-Q\/agy-fast\/commit\/abcdef1234567890/);
+    assert.match(mainDoc, /Release: https:\/\/github\.com\/bro4cvf-hash\/agy-fast\/commit\/abcdef1234567890/);
   });
 
   it("treats copied installs inside plugins/agy-fast with src/ as copied instead of dev-source", async () => {
@@ -1329,11 +1405,11 @@ rl.on("line", (line) => {
 
     // 2. buildGithubCompareUrl formats compare diff links cleanly
     assert.equal(
-      buildGithubCompareUrl("https://github.com/INK-Q/agy-fast.git", "0.3.2", "v0.3.3"),
-      "https://github.com/INK-Q/agy-fast/compare/v0.3.2...v0.3.3",
+      buildGithubCompareUrl("https://github.com/bro4cvf-hash/agy-fast.git", "0.3.2", "v0.3.3"),
+      "https://github.com/bro4cvf-hash/agy-fast/compare/v0.3.2...v0.3.3",
     );
     assert.equal(
-      buildGithubCompareUrl("https://github.com/INK-Q/agy-fast.git", "0.3.3", "v0.3.3"),
+      buildGithubCompareUrl("https://github.com/bro4cvf-hash/agy-fast.git", "0.3.3", "v0.3.3"),
       undefined,
     );
 

@@ -245,12 +245,10 @@ export class McpStdioServer {
         // Ignore malformed or non-local file: URIs
       }
     }
-    if (paths.length > 0) {
-      try {
-        this.onWorkspaceRoots?.(paths);
-      } catch {
-        // Never crash the MCP server if a client-reported root is inaccessible
-      }
+    try {
+      this.onWorkspaceRoots?.(paths);
+    } catch {
+      // Never crash the MCP server if a client-reported root is inaccessible
     }
   }
 
@@ -503,8 +501,88 @@ export class McpStdioServer {
   ): void {
     this.onDrainExit = onExit;
     const maxFrameBytes = this.maxFrameBytes;
-    let buffer: Buffer = Buffer.alloc(0);
+    let chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let ndjsonNoNewlineCount = 0;
     let discardingOversizedLine = false;
+
+    const clearBuffer = (): void => {
+      chunks = [];
+      totalBytes = 0;
+      ndjsonNoNewlineCount = 0;
+    };
+
+    const peekBytes = (maxLen: number): Buffer => {
+      if (totalBytes === 0 || maxLen <= 0) return Buffer.alloc(0);
+      const head = chunks[0]!;
+      if (head.length >= maxLen || chunks.length === 1) {
+        return head.subarray(0, Math.min(head.length, maxLen));
+      }
+      const len = Math.min(totalBytes, maxLen);
+      const parts: Buffer[] = [];
+      let remaining = len;
+      for (let i = 0; i < chunks.length && remaining > 0; i++) {
+        const c = chunks[i]!;
+        if (c.length <= remaining) {
+          parts.push(c);
+          remaining -= c.length;
+        } else {
+          parts.push(c.subarray(0, remaining));
+          remaining = 0;
+        }
+      }
+      return Buffer.concat(parts, len);
+    };
+
+    const discardBytes = (n: number): void => {
+      let remaining = n;
+      while (remaining > 0 && chunks.length > 0) {
+        const head = chunks[0]!;
+        if (head.length <= remaining) {
+          chunks.shift();
+          remaining -= head.length;
+          totalBytes -= head.length;
+        } else {
+          chunks[0] = head.subarray(remaining);
+          totalBytes -= remaining;
+          remaining = 0;
+        }
+      }
+      ndjsonNoNewlineCount = 0;
+    };
+
+    const takeBytes = (n: number): Buffer => {
+      if (n <= 0) return Buffer.alloc(0);
+      const head = chunks[0]!;
+      if (head.length >= n) {
+        const out = head.subarray(0, n);
+        if (head.length === n) {
+          chunks.shift();
+        } else {
+          chunks[0] = head.subarray(n);
+        }
+        totalBytes -= n;
+        ndjsonNoNewlineCount = 0;
+        return out;
+      }
+      const parts: Buffer[] = [];
+      let remaining = n;
+      while (remaining > 0 && chunks.length > 0) {
+        const cur = chunks[0]!;
+        if (cur.length <= remaining) {
+          parts.push(cur);
+          chunks.shift();
+          remaining -= cur.length;
+        } else {
+          parts.push(cur.subarray(0, remaining));
+          chunks[0] = cur.subarray(remaining);
+          remaining = 0;
+        }
+      }
+      totalBytes -= n;
+      ndjsonNoNewlineCount = 0;
+      return Buffer.concat(parts, n);
+    };
 
     const writeResponse = (
       payload: JsonRpcResponse | JsonRpcResponse[] | JsonRpcOutgoingRequest,
@@ -675,46 +753,66 @@ export class McpStdioServer {
     };
 
     const drainBuffer = (): void => {
-      while (buffer.length > 0) {
+      while (totalBytes > 0) {
         if (discardingOversizedLine) {
-          const nlIdx = buffer.indexOf(0x0a);
-          if (nlIdx === -1) {
-            buffer = Buffer.alloc(0);
+          let foundNl = false;
+          while (chunks.length > 0) {
+            const head = chunks[0]!;
+            const nlIdx = head.indexOf(0x0a);
+            if (nlIdx === -1) {
+              chunks.shift();
+              totalBytes -= head.length;
+              continue;
+            }
+            discardingOversizedLine = false;
+            if (nlIdx + 1 >= head.length) {
+              chunks.shift();
+            } else {
+              chunks[0] = head.subarray(nlIdx + 1);
+            }
+            totalBytes -= nlIdx + 1;
+            ndjsonNoNewlineCount = 0;
+            foundNl = true;
             break;
           }
-          discardingOversizedLine = false;
-          buffer =
-            nlIdx + 1 >= buffer.length
-              ? Buffer.alloc(0)
-              : Buffer.from(buffer.subarray(nlIdx + 1));
+          if (!foundNl) {
+            clearBuffer();
+            break;
+          }
           continue;
         }
 
         // Trim leading blank lines / whitespace
-        let offset = 0;
-        while (
-          offset < buffer.length &&
-          (buffer[offset] === 0x0a || buffer[offset] === 0x0d)
-        ) {
-          offset++;
+        while (chunks.length > 0) {
+          const head = chunks[0]!;
+          let offset = 0;
+          while (
+            offset < head.length &&
+            (head[offset] === 0x0a || head[offset] === 0x0d)
+          ) {
+            offset++;
+          }
+          if (offset === 0) break;
+          if (offset >= head.length) {
+            chunks.shift();
+          } else {
+            chunks[0] = head.subarray(offset);
+          }
+          totalBytes -= offset;
+          ndjsonNoNewlineCount = 0;
         }
-        if (offset > 0) {
-          buffer = buffer.subarray(offset);
-          if (buffer.length === 0) break;
-        }
+        if (totalBytes === 0) break;
 
         // Check for optional Content-Length / Content-Type LSP-style header framing
-        const headerProbe = buffer.subarray(0, 16).toString("latin1").toLowerCase();
+        const headerProbe = peekBytes(16).toString("latin1").toLowerCase();
         if (
           headerProbe.startsWith("content-length:") ||
           headerProbe.startsWith("content-type:")
         ) {
-          const headerScan = buffer
-            .subarray(0, Math.min(buffer.length, 16_384))
-            .toString("latin1");
+          const headerScan = peekBytes(16_384).toString("latin1");
           const sepMatch = /\r?\n\r?\n/.exec(headerScan);
           if (!sepMatch) {
-            if (buffer.length >= 16_384) {
+            if (totalBytes >= 16_384) {
               writeResponse(
                 {
                   jsonrpc: "2.0",
@@ -723,7 +821,7 @@ export class McpStdioServer {
                 },
                 true,
               );
-              buffer = Buffer.alloc(0);
+              clearBuffer();
             }
             break; // wait for complete header
           }
@@ -741,7 +839,7 @@ export class McpStdioServer {
               },
               true,
             );
-            buffer = buffer.subarray(sepIdx + sepLen);
+            discardBytes(sepIdx + sepLen);
             continue;
           }
           const contentLength = Number(clMatches[0]![1]!);
@@ -754,28 +852,36 @@ export class McpStdioServer {
               },
               true,
             );
-            buffer = Buffer.alloc(0);
+            clearBuffer();
             break;
           }
           const bodyStart = sepIdx + sepLen;
-          if (buffer.length < bodyStart + contentLength) {
+          if (totalBytes < bodyStart + contentLength) {
             break; // wait for complete body
           }
-          const bodyText = buffer
-            .subarray(bodyStart, bodyStart + contentLength)
-            .toString("utf8");
-          buffer = buffer.subarray(bodyStart + contentLength);
+          discardBytes(bodyStart);
+          const bodyText = takeBytes(contentLength).toString("utf8");
           dispatchRawJson(bodyText, true);
           continue;
         }
 
         // Standard MCP Stdio newline-delimited JSON framing
-        const newlineIdx = buffer.indexOf(0x0a);
-        if (newlineIdx === -1) {
-          const pendingLen =
-            buffer.length > 0 && buffer[buffer.length - 1] === 0x0d
-              ? buffer.length - 1
-              : buffer.length;
+        let nlChunkIdx = -1;
+        let nlByteOffset = -1;
+        for (let i = ndjsonNoNewlineCount; i < chunks.length; i++) {
+          const idx = chunks[i]!.indexOf(0x0a);
+          if (idx !== -1) {
+            nlChunkIdx = i;
+            nlByteOffset = idx;
+            break;
+          }
+          ndjsonNoNewlineCount = i + 1;
+        }
+        if (nlChunkIdx === -1) {
+          const lastChunk = chunks[chunks.length - 1];
+          const endsWithCr =
+            lastChunk !== undefined && lastChunk[lastChunk.length - 1] === 0x0d;
+          const pendingLen = endsWithCr ? totalBytes - 1 : totalBytes;
           if (pendingLen > maxFrameBytes) {
             writeResponse(
               {
@@ -789,15 +895,21 @@ export class McpStdioServer {
               false,
             );
             discardingOversizedLine = true;
-            buffer = Buffer.alloc(0);
+            clearBuffer();
           }
           break;
         }
 
-        const lineLen =
-          newlineIdx > 0 && buffer[newlineIdx - 1] === 0x0d
-            ? newlineIdx - 1
-            : newlineIdx;
+        let lineTotalBytes = nlByteOffset;
+        for (let i = 0; i < nlChunkIdx; i++) {
+          lineTotalBytes += chunks[i]!.length;
+        }
+        const hasCrBeforeNl =
+          nlByteOffset > 0
+            ? chunks[nlChunkIdx]![nlByteOffset - 1] === 0x0d
+            : nlChunkIdx > 0 &&
+              chunks[nlChunkIdx - 1]![chunks[nlChunkIdx - 1]!.length - 1] === 0x0d;
+        const lineLen = hasCrBeforeNl ? lineTotalBytes - 1 : lineTotalBytes;
         if (lineLen > maxFrameBytes) {
           writeResponse(
             {
@@ -810,15 +922,12 @@ export class McpStdioServer {
             },
             false,
           );
-          buffer =
-            newlineIdx + 1 >= buffer.length
-              ? Buffer.alloc(0)
-              : Buffer.from(buffer.subarray(newlineIdx + 1));
+          discardBytes(lineTotalBytes + 1);
           continue;
         }
 
-        const lineBuf = buffer.subarray(0, newlineIdx);
-        buffer = buffer.subarray(newlineIdx + 1);
+        const lineBuf = takeBytes(lineTotalBytes);
+        discardBytes(1);
         const line = lineBuf.toString("utf8").trim();
         if (line.length > 0) {
           dispatchRawJson(line, false);
@@ -828,7 +937,10 @@ export class McpStdioServer {
 
     input.on("data", (chunk: Buffer | string) => {
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-      buffer = buffer.length === 0 ? buf : Buffer.concat([buffer, buf]);
+      if (buf.length > 0) {
+        chunks.push(buf);
+        totalBytes += buf.length;
+      }
       drainBuffer();
     });
 
@@ -836,8 +948,11 @@ export class McpStdioServer {
       if (this.stdinEnded) return;
       const wasDiscarding = discardingOversizedLine;
       discardingOversizedLine = false;
-      const remaining = flushTrailing && !wasDiscarding ? buffer.toString("utf8").trim() : "";
-      buffer = Buffer.alloc(0);
+      const remaining =
+        flushTrailing && !wasDiscarding && totalBytes > 0
+          ? takeBytes(totalBytes).toString("utf8").trim()
+          : "";
+      clearBuffer();
       this.stdinEnded = true;
       if (flushTrailing && remaining.length > 0) {
         const lowerRem = remaining.toLowerCase();

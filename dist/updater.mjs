@@ -3,6 +3,7 @@
 
 
 // src/updater.ts
+import fs2 from "node:fs";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -18,6 +19,9 @@ import { spawn, spawnSync } from "node:child_process";
 import path from "node:path";
 var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
 var WINDOWS_CODEPAGE_LABELS = {
+  437: "ibm437",
+  850: "ibm850",
+  852: "ibm852",
   866: "ibm866",
   874: "windows-874",
   936: "gb18030",
@@ -36,6 +40,23 @@ var WINDOWS_CODEPAGE_LABELS = {
   1258: "windows-1258",
   65001: "utf-8"
 };
+var OEM_HIGH_BYTE_TABLES = {
+  ibm437: "\xC7\xFC\xE9\xE2\xE4\xE0\xE5\xE7\xEA\xEB\xE8\xEF\xEE\xEC\xC4\xC5\xC9\xE6\xC6\xF4\xF6\xF2\xFB\xF9\xFF\xD6\xDC\xA2\xA3\xA5\u20A7\u0192\xE1\xED\xF3\xFA\xF1\xD1\xAA\xBA\xBF\u2310\xAC\xBD\xBC\xA1\xAB\xBB\u2591\u2592\u2593\u2502\u2524\u2561\u2562\u2556\u2555\u2563\u2551\u2557\u255D\u255C\u255B\u2510\u2514\u2534\u252C\u251C\u2500\u253C\u255E\u255F\u255A\u2554\u2569\u2566\u2560\u2550\u256C\u2567\u2568\u2564\u2565\u2559\u2558\u2552\u2553\u256B\u256A\u2518\u250C\u2588\u2584\u258C\u2590\u2580\u03B1\xDF\u0393\u03C0\u03A3\u03C3\xB5\u03C4\u03A6\u0398\u03A9\u03B4\u221E\u03C6\u03B5\u2229\u2261\xB1\u2265\u2264\u2320\u2321\xF7\u2248\xB0\u2219\xB7\u221A\u207F\xB2\u25A0\xA0",
+  ibm850: "\xC7\xFC\xE9\xE2\xE4\xE0\xE5\xE7\xEA\xEB\xE8\xEF\xEE\xEC\xC4\xC5\xC9\xE6\xC6\xF4\xF6\xF2\xFB\xF9\xFF\xD6\xDC\xF8\xA3\xD8\xD7\u0192\xE1\xED\xF3\xFA\xF1\xD1\xAA\xBA\xBF\xAE\xAC\xBD\xBC\xA1\xAB\xBB\u2591\u2592\u2593\u2502\u2524\xC1\xC2\xC0\xA9\u2563\u2551\u2557\u255D\xA2\xA5\u2510\u2514\u2534\u252C\u251C\u2500\u253C\xE3\xC3\u255A\u2554\u2569\u2566\u2560\u2550\u256C\xA4\xF0\xD0\xCA\xCB\xC8\u0131\xCD\xCE\xCF\u2518\u250C\u2588\u2584\xA6\xCC\u2580\xD3\xDF\xD4\xD2\xF5\xD5\xB5\xFE\xDE\xDA\xDB\xD9\xFD\xDD\xAF\xB4\xAD\xB1\u2017\xBE\xB6\xA7\xF7\xB8\xB0\xA8\xB7\xB9\xB3\xB2\u25A0\xA0",
+  ibm852: "\xC7\xFC\xE9\xE2\xE4\u016F\u0107\xE7\u0142\xEB\u0150\u0151\xEE\u0179\xC4\u0106\xC9\u0139\u013A\xF4\xF6\u013D\u013E\u015A\u015B\xD6\xDC\u0164\u0165\u0141\xD7\u010D\xE1\xED\xF3\xFA\u0104\u0105\u017D\u017E\u0118\u0119\xAC\u017A\u010C\u015F\xAB\xBB\u2591\u2592\u2593\u2502\u2524\xC1\xC2\u011A\u015E\u2563\u2551\u2557\u255D\u017B\u017C\u2510\u2514\u2534\u252C\u251C\u2500\u253C\u0102\u0103\u255A\u2554\u2569\u2566\u2560\u2550\u256C\xA4\u0111\u0110\u010E\xCB\u010F\u0147\xCD\xCE\u011B\u2518\u250C\u2588\u2584\u0162\u016E\u2580\xD3\xDF\xD4\u0143\u0144\u0148\u0160\u0161\u0154\xDA\u0155\u0170\xFD\xDD\u0163\xB4\xAD\u02DD\u02DB\u02C7\u02D8\xA7\xF7\xB8\xB0\xA8\u02D9\u0171\u0158\u0159\u25A0\xA0"
+};
+function createOemDecoder(table) {
+  return {
+    decode(input) {
+      let out = "";
+      for (let i = 0; i < input.length; i++) {
+        const b = input[i];
+        out += b < 128 ? String.fromCharCode(b) : table[b - 128];
+      }
+      return out;
+    }
+  };
+}
 var strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
 var cachedWindowsFallbackEncoding;
 var fallbackDecoderCache = /* @__PURE__ */ new Map();
@@ -45,6 +66,15 @@ function parseWindowsCodePage(output) {
   const cp = Number.parseInt(match[1], 10);
   const mapped = WINDOWS_CODEPAGE_LABELS[cp];
   return mapped && mapped !== "utf-8" ? mapped : null;
+}
+function stripLeadingIncompleteUtf8(buf) {
+  if (buf.length === 0) return buf;
+  let i = 0;
+  const maxSkip = Math.min(3, buf.length);
+  while (i < maxSkip && (buf[i] & 192) === 128) {
+    i++;
+  }
+  return i > 0 ? buf.subarray(i) : buf;
 }
 function stripTrailingIncompleteUtf8(buf) {
   if (buf.length === 0) return buf;
@@ -113,7 +143,8 @@ function decodeProcessOutput(buf, truncated = false, fallbackEncoding) {
       if (cached) {
         decoder = cached;
       } else {
-        decoder = new TextDecoder(label);
+        const oemTable = OEM_HIGH_BYTE_TABLES[label];
+        decoder = oemTable ? createOemDecoder(oemTable) : new TextDecoder(label);
         fallbackDecoderCache.set(label, decoder);
       }
     } catch {
@@ -207,19 +238,124 @@ function withNonInteractiveGitEnv(baseEnv = process.env, platform = process.plat
   }
   return result;
 }
+var HeadTailCollector = class {
+  maxBytes;
+  headBudget;
+  tailBudget;
+  headChunks = [];
+  tailChunks = [];
+  tailHeadIdx = 0;
+  headBytes = 0;
+  tailBytes = 0;
+  totalBytes = 0;
+  truncated = false;
+  constructor(maxBytes) {
+    this.maxBytes = Math.max(0, Math.trunc(maxBytes));
+    this.headBudget = Math.floor(this.maxBytes * 0.25);
+    this.tailBudget = this.maxBytes - this.headBudget;
+  }
+  push(chunk) {
+    if (chunk.length === 0) return;
+    this.totalBytes += chunk.length;
+    if (this.maxBytes === 0) {
+      this.truncated = true;
+      return;
+    }
+    let offset = 0;
+    if (this.headBytes < this.headBudget) {
+      const take = Math.min(chunk.length, this.headBudget - this.headBytes);
+      this.headChunks.push(take === chunk.length ? chunk : chunk.subarray(0, take));
+      this.headBytes += take;
+      offset = take;
+    }
+    if (offset >= chunk.length) return;
+    const rem = offset === 0 ? chunk : chunk.subarray(offset);
+    if (this.tailBudget === 0) {
+      this.truncated = true;
+      return;
+    }
+    if (rem.length >= this.tailBudget) {
+      if (this.tailBytes > 0 || rem.length > this.tailBudget) {
+        this.truncated = true;
+      }
+      this.tailChunks = [
+        rem.length === this.tailBudget ? rem : rem.subarray(rem.length - this.tailBudget)
+      ];
+      this.tailHeadIdx = 0;
+      this.tailBytes = this.tailBudget;
+      return;
+    }
+    this.tailChunks.push(rem);
+    this.tailBytes += rem.length;
+    if (this.tailBytes > this.tailBudget) {
+      this.truncated = true;
+      while (this.tailBytes > this.tailBudget && this.tailHeadIdx < this.tailChunks.length) {
+        const excess = this.tailBytes - this.tailBudget;
+        const first = this.tailChunks[this.tailHeadIdx];
+        if (first.length <= excess) {
+          this.tailBytes -= first.length;
+          this.tailHeadIdx++;
+        } else {
+          this.tailChunks[this.tailHeadIdx] = first.subarray(excess);
+          this.tailBytes -= excess;
+        }
+      }
+      if (this.tailHeadIdx > 64 && this.tailHeadIdx * 2 >= this.tailChunks.length) {
+        this.tailChunks = this.tailChunks.slice(this.tailHeadIdx);
+        this.tailHeadIdx = 0;
+      }
+    }
+  }
+  decode() {
+    if (this.totalBytes === 0 || this.maxBytes === 0) return "";
+    const activeTail = this.tailHeadIdx === 0 ? this.tailChunks : this.tailChunks.slice(this.tailHeadIdx);
+    if (!this.truncated) {
+      return decodeProcessOutput(Buffer.concat([...this.headChunks, ...activeTail]), false);
+    }
+    const headBuf = Buffer.concat(this.headChunks);
+    const rawTailBuf = Buffer.concat(activeTail);
+    const strippedTail = stripLeadingIncompleteUtf8(rawTailBuf);
+    let tailBuf = rawTailBuf;
+    if (strippedTail !== rawTailBuf) {
+      try {
+        strictUtf8Decoder.decode(strippedTail);
+        tailBuf = strippedTail;
+      } catch {
+        try {
+          strictUtf8Decoder.decode(stripTrailingIncompleteUtf8(strippedTail));
+          tailBuf = strippedTail;
+        } catch {
+        }
+      }
+    }
+    const headText = headBuf.length > 0 ? decodeProcessOutput(headBuf, true) : "";
+    const tailText = tailBuf.length > 0 ? decodeProcessOutput(tailBuf, true) : "";
+    const omittedBytes = Math.max(0, this.totalBytes - headBuf.length - rawTailBuf.length);
+    const marker = `... [truncated: omitted ${omittedBytes} bytes from middle; total ${this.totalBytes} bytes] ...`;
+    if (headText && tailText) {
+      const leadSep = headText.endsWith("\n") ? "" : "\n";
+      const trailSep = tailText.startsWith("\n") ? "" : "\n";
+      return `${headText}${leadSep}${marker}${trailSep}${tailText}`;
+    }
+    if (headText) {
+      return `${headText}${headText.endsWith("\n") ? "" : "\n"}${marker}
+`;
+    }
+    if (tailText) {
+      return `${marker}${tailText.startsWith("\n") ? "" : "\n"}${tailText}`;
+    }
+    return "";
+  }
+};
 function spawnAndCollect(commandOrBin, args, shell, options) {
   const startMs = Date.now();
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const detached = process.platform !== "win32";
   return new Promise((resolve) => {
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let stdoutTruncated = false;
-    let stderrTruncated = false;
+    const stdoutCollector = new HeadTailCollector(maxOutputBytes);
+    const stderrCollector = new HeadTailCollector(maxOutputBytes);
     let timedOut = false;
     let settled = false;
-    const stdoutChunks = [];
-    const stderrChunks = [];
     let child;
     try {
       child = spawn(commandOrBin, args, {
@@ -267,41 +403,17 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         signal,
         timedOut,
         durationMs: Date.now() - startMs,
-        stdout: decodeProcessOutput(Buffer.concat(stdoutChunks), stdoutTruncated),
-        stderr: decodeProcessOutput(Buffer.concat(stderrChunks), stderrTruncated),
-        truncated: stdoutTruncated || stderrTruncated,
+        stdout: stdoutCollector.decode(),
+        stderr: stderrCollector.decode(),
+        truncated: stdoutCollector.truncated || stderrCollector.truncated,
         error
       });
     };
     child.stdout?.on("data", (chunk) => {
-      if (stdoutBytes >= maxOutputBytes) {
-        stdoutTruncated = true;
-        return;
-      }
-      const remaining = maxOutputBytes - stdoutBytes;
-      if (chunk.length > remaining) {
-        stdoutChunks.push(chunk.subarray(0, remaining));
-        stdoutBytes += remaining;
-        stdoutTruncated = true;
-      } else {
-        stdoutChunks.push(chunk);
-        stdoutBytes += chunk.length;
-      }
+      stdoutCollector.push(chunk);
     });
     child.stderr?.on("data", (chunk) => {
-      if (stderrBytes >= maxOutputBytes) {
-        stderrTruncated = true;
-        return;
-      }
-      const remaining = maxOutputBytes - stderrBytes;
-      if (chunk.length > remaining) {
-        stderrChunks.push(chunk.subarray(0, remaining));
-        stderrBytes += remaining;
-        stderrTruncated = true;
-      } else {
-        stderrChunks.push(chunk);
-        stderrBytes += chunk.length;
-      }
+      stderrCollector.push(chunk);
     });
     child.on("error", (err) => {
       finish(null, null, err.message);
@@ -313,7 +425,8 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
 }
 
 // src/utils/updater-core.ts
-var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
+var DEFAULT_REPO_URL = "https://github.com/bro4cvf-hash/agy-fast.git";
+var DEFAULT_GITHUB_SLUG = "bro4cvf-hash/agy-fast";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
 var UPDATER_RUNTIME_FILES = [
@@ -324,7 +437,7 @@ var UPDATER_RUNTIME_FILES = [
   "assets/logo.svg",
   "dist/mcp-server.mjs",
   "dist/session-start.mjs",
-  "dist/session-stop.mjs",
+  "dist/pre-tool-use.mjs",
   "dist/benchmark.mjs",
   "dist/updater.mjs",
   "scripts/install.mjs",
@@ -366,6 +479,32 @@ function getHomeDir(env = process.env, platform = process.platform) {
   }
   return env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
 }
+function toComparePath(targetPath, platform = process.platform) {
+  const normalized = path2.resolve(targetPath);
+  return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
+}
+async function canonicalizeExistingPath(targetPath) {
+  const resolved = path2.resolve(targetPath);
+  const tail = [];
+  let cur = resolved;
+  while (true) {
+    try {
+      const real = await fs.realpath(cur);
+      return tail.length > 0 ? path2.join(real, ...tail.reverse()) : real;
+    } catch (err) {
+      const code = err?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return resolved;
+      }
+      const parent = path2.dirname(cur);
+      if (parent === cur) {
+        return resolved;
+      }
+      tail.push(path2.basename(cur));
+      cur = parent;
+    }
+  }
+}
 function canonicalizePathForStateKey(targetPath, platform = process.platform) {
   const resolved = path2.resolve(targetPath);
   const tail = [];
@@ -391,8 +530,10 @@ function canonicalizePathForStateKey(targetPath, platform = process.platform) {
       cur = parent;
     }
   }
-  const normalized = path2.resolve(canonical);
-  return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
+  return toComparePath(canonical, platform);
+}
+async function getUpdaterStatePath(targetDir, env = process.env) {
+  return getUpdaterPaths(env, targetDir).stateFile;
 }
 function getUpdaterPaths(env = process.env, pluginDir) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
@@ -1189,8 +1330,8 @@ async function verifyStagedPlugin(stagingDir) {
       try {
         const lines = stdout.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
         const listResp = lines.find((m) => m.id === 2);
-        const tools = listResp?.result?.tools?.map((t) => t.name) ?? [];
-        resolve(tools.length >= 4);
+        const tools = Array.isArray(listResp?.result?.tools) ? listResp.result.tools : [];
+        resolve(EAGER_MCP_TOOLS.every((name) => tools.some((t) => t?.name === name)));
       } catch {
         resolve(false);
       }
@@ -1806,18 +1947,47 @@ async function main() {
     process.exitCode = 1;
   }
 }
-main().catch((err) => {
-  if (!process.argv.includes("--background")) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    if (process.argv.includes("--json")) {
-      process.stdout.write(
-        `${JSON.stringify({ status: "error", message: errMsg, error: errMsg }, null, 2)}
-`
-      );
-    } else {
-      process.stderr.write(`Error: ${errMsg}
-`);
+function isMainEntrypoint() {
+  const entryArg = process.argv[1];
+  if (!entryArg) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  const resolveReal = (p) => {
+    try {
+      return typeof fs2.realpathSync.native === "function" ? fs2.realpathSync.native(p) : fs2.realpathSync(p);
+    } catch {
+      return path3.resolve(p);
     }
-    process.exitCode = 1;
-  }
-});
+  };
+  return toComparePath(resolveReal(entryArg)) === toComparePath(resolveReal(selfPath));
+}
+if (isMainEntrypoint()) {
+  main().catch((err) => {
+    if (!process.argv.includes("--background")) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (process.argv.includes("--json")) {
+        process.stdout.write(
+          `${JSON.stringify({ status: "error", message: errMsg, error: errMsg }, null, 2)}
+`
+        );
+      } else {
+        process.stderr.write(`Error: ${errMsg}
+`);
+      }
+      process.exitCode = 1;
+    }
+  });
+}
+export {
+  DEFAULT_GITHUB_SLUG,
+  DEFAULT_REPO_URL,
+  EAGER_MCP_TOOLS,
+  UPDATER_OPTIONAL_FILES,
+  UPDATER_RUNTIME_FILES,
+  applyToolLoadingToMcpConfig,
+  canonicalizeExistingPath,
+  getHomeDir,
+  getUpdaterStatePath,
+  parseToolLoadingMode,
+  syncRuntimeFilesAtomically,
+  toComparePath
+};
